@@ -2,6 +2,8 @@
 
 Jetson Orin Nano 8 GB 上的國語、粵語、英語助手。手機用 HTTPS 網頁收音與播放；Silero VAD、SenseVoice Small INT8、Qwen 2.5 1.5B Q4（llama.cpp / Vulkan Orin GPU）、Kokoro v1.1 和粵語 VITS 全部在 Jetson 推論，不使用雲端語音或 LLM API。
 
+![小安通話畫面：準備通話、連線碼、聲音與注意力設定](docs/ui.png)
+
 ## 開始通話
 
 1. 手機用 Safari 或 Chrome 開啟 Pinggy 的 `https://` 網址。如果看到 Pinggy 的中繼頁，選擇繼續。
