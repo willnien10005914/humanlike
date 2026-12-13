@@ -1,0 +1,483 @@
+import asyncio
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+import numpy as np
+
+import attention
+from conversation import Conversation, addressed_text, requested_language, split_phrase, switch_only, wants_stop
+from engines import FILLERS, PROMPTS, VOICES, Clip, Offline, Recognized, Voice, news_topic
+from memory import Memory, friend_name, introduction
+
+
+class Wire:
+    def __init__(self):
+        self.events = []
+
+    async def send_json(self, msg):
+        self.events.append(msg)
+
+    async def send_bytes(self, msg):
+        self.events.append({"type": "audio", "turn": struct.unpack_from("<I", msg)[0], "pcm": msg[4:]})
+
+    def of(self, typ):
+        return [event for event in self.events if event["type"] == typ]
+
+
+class Speech:
+    def __init__(self):
+        self.rate = 24000
+        self.asr_pool = ThreadPoolExecutor(1)
+        self.tts_pool = ThreadPoolExecutor(1)
+        self.speaker_pool = ThreadPoolExecutor(1)
+        self.text = ""
+        self.event = "Speech"
+        self.embedding, self.db, self.seconds, self.mixed = None, -20., .5, None
+        self.clips = {}
+        for voice in VOICES:
+            for lang, prompts in PROMPTS.items():
+                for kind in prompts:
+                    self.clips[voice, lang, kind] = tuple(Clip(f"{kind}{i}", bytes([0x12, 0x34])) for i in range(2))
+                for style in ("polite", "annoyed", "happy", "sad"):
+                    self.clips[voice, lang, f"filler:{style}"] = (Clip("filler", b"\x12\x34"), Clip("filler2", b"\x12\x34"))
+
+    def recognize(self, _):
+        return Recognized(self.text, self.event)
+
+    def voiceprint(self, _):
+        return Voice(self.embedding, self.db, self.seconds)
+
+    def consistency(self, _):
+        return self.mixed
+
+    def synth(self, _, voice, speed=1.02, lang="zh"):
+        self.lang = lang
+        self.last_speed = speed
+        return b"\x10\x20" if voice == "male" else b"\x30\x40"
+
+
+class Brain:
+    search_url = "http://localhost:8888"
+    accepted = True
+    aborted = False
+
+    def __init__(self):
+        self.started = asyncio.Event()
+        self.blocked = None
+
+    offline = False
+
+    async def classify(self, text, previous, *, cold=False, ongoing=False):
+        self.cold, self.ongoing = cold, ongoing
+        return self.accepted
+
+    async def lookup(self, kind, text, lang):
+        self.kind = kind
+        if self.offline:
+            raise Offline("ClientConnectorError")
+        return [{"url": f"https://example.test/{kind}", "title": text, "snippet": "背景資料" + kind}]
+
+    async def stream(self, messages, lang, results, *, style="polite", kind=None, today="", memory=None, previous=""):
+        self.previous = previous
+        self.recall = memory
+        self.results = results
+        self.style = style
+        self.streamed = True
+        yield "I can help with that! " if lang == "en" else "好啊，我可以幫你。"
+        self.started.set()
+        if self.blocked:
+            try:
+                await self.blocked.wait()
+            finally:
+                self.aborted = True
+        yield "What would you like to know?" if lang == "en" else "你想聊些什麼呢？"
+
+
+class ConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.s = Speech()
+        self.wire = Wire()
+        self.b = Brain()
+        self.session = Conversation(self.wire, self.s, self.b, "female", vad=object())
+
+    async def asyncTearDown(self):
+        await self.session.close()
+        self.s.asr_pool.shutdown(cancel_futures=True)
+        self.s.tts_pool.shutdown(cancel_futures=True)
+        self.s.speaker_pool.shutdown(cancel_futures=True)
+
+    async def say(self, text):
+        self.s.text = text
+        self.session.epoch += 1
+        await self.session.turn(np.zeros(512, dtype=np.float32))
+
+    async def test_standby_wake_then_reject_background(self):
+        await self.say("可以幫我一個忙嗎？")
+        self.assertEqual(self.session.state, "standby")
+        self.assertFalse(self.wire.of("user"))
+        await self.say("嗨，小安！")
+        self.assertEqual(self.session.state, "speaking")
+        self.assertTrue(self.wire.of("end_audio"))
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.assertEqual(self.session.state, "ready")
+        self.b.accepted = False
+        await self.say("王太太，門口有客人。")
+        self.assertEqual(self.session.state, "standby")
+        self.assertFalse(self.wire.of("user"))
+
+    async def test_voice_language_search_and_unique_turn_ids(self):
+        await self.session.control({"type": "voice", "value": "male"})
+        await self.say("小安，用英文回答，幫我查一下最新新聞")
+        self.assertEqual(self.session.language, "en")
+        self.assertTrue(self.wire.of("sources"))
+        self.assertIn(b"\x10\x20", [a["pcm"] for a in self.wire.of("audio")])
+        self.assertNotIn("?", self.wire.of("assistant")[-1]["text"])
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        await self.say("小安，切換到中文")
+        self.assertEqual(self.session.language, "zh")
+        self.assertEqual([x["turn"] for x in self.wire.of("begin")], [1, 2])
+
+    async def test_barge_in_aborts_model_and_audio(self):
+        self.b.blocked = asyncio.Event()
+        self.s.text = "小安，你是誰"
+        self.session.task = asyncio.create_task(self.session.turn(np.zeros(512, dtype=np.float32)))
+        await asyncio.wait_for(self.b.started.wait(), 1)
+        await self.session.interrupt()
+        self.assertTrue(self.b.aborted)
+        self.assertTrue(self.wire.of("clear"))
+        self.assertFalse(self.wire.of("end_audio"))
+        self.assertFalse(self.session.output_pending)
+        self.assertFalse(self.session.history)
+
+    async def test_filler_when_inference_is_slow(self):
+        self.b.blocked = blocker = asyncio.Event()
+        self.s.text = "小安，你是誰"
+
+        async def slow_stream(*_, **_options):
+            await blocker.wait()
+            yield "這是回答。"
+
+        with patch.object(self.b, "stream", slow_stream), patch("conversation.FILLER_SECONDS", .01):
+            self.session.task = asyncio.create_task(self.session.turn(np.zeros(512, dtype=np.float32)))
+            for _ in range(50):
+                if self.wire.of("audio"):
+                    break
+                await asyncio.sleep(.01)
+            self.assertEqual(self.wire.of("audio")[0]["pcm"], b"\x12\x34")
+            blocker.set()
+            await self.session.task
+            self.assertEqual(self.wire.of("audio")[1]["pcm"], b"\x30\x40")
+
+    async def test_attention_modes_style_timing_and_audio_tail(self):
+        await self.say("可以幫我嗎？")
+        self.assertEqual(self.wire.of("attention")[-1]["reason"], "wake")
+        await self.session.control({"type": "settings", "mode": "semantic", "style": "happy", "speed": 1.15})
+        await self.say("王先生，外面的包裹是你的。")
+        self.assertEqual(self.wire.of("attention")[-1]["reason"], "other")
+        await self.say("可以幫我嗎？")
+        self.assertTrue(self.b.cold)
+        self.assertEqual(self.b.style, "happy")
+        self.assertAlmostEqual(self.s.last_speed, 1.15 * 1.1)
+        self.assertEqual(self.wire.of("applied")[-1]["style"], "happy")
+        audio = self.wire.of("audio")
+        self.assertEqual(sum(len(x["pcm"]) for x in audio if not any(x["pcm"])), 12480)
+        self.assertEqual(self.wire.of("end_audio")[-1]["turn"], self.session.epoch)
+        metrics = self.wire.of("perf")[-1]["values"]
+        self.assertTrue({"recording", "vad_silence", "asr", "attention", "llm", "tts", "answer"} <= metrics.keys())
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.b.accepted = False
+        await self.session.control({"type": "settings", "mode": "direct"})
+        await self.say("直接跟我說話。")
+        self.assertEqual(self.wire.of("attention")[-1]["reason"], "addressed")
+        await self.say("先旁聽。")
+        await self.say("這一輪暫停。")
+        self.assertEqual(self.wire.of("attention")[-1]["reason"], "paused")
+
+    async def test_semantic_explicit_request_does_not_depend_on_router_guess(self):
+        self.b.accepted = False
+        await self.session.control({"type": "settings", "mode": "semantic"})
+        await self.say("請問王先生，這個是您的嗎？")
+        self.assertEqual(self.wire.of("attention")[-1]["reason"], "other")
+        await self.say("請問5加3等於多少？")
+        self.assertEqual(self.wire.of("attention")[-1]["reason"], "addressed")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "請問5加3等於多少？")
+
+    async def test_news_offline_replies_with_funny_line_without_calling_the_model(self):
+        self.b.offline = True
+        self.b.streamed = False
+        await self.say("小安，今天有什麼新聞？")
+        self.assertEqual(self.b.kind, "news")
+        self.assertFalse(self.b.streamed)
+        self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("offline"))
+        self.assertTrue(self.wire.of("end_audio"))
+
+    async def test_same_voice_continues_conversation_and_other_voice_does_not(self):
+        self.b.accepted = False
+        mine, other = np.eye(8, dtype=np.float32)[0], np.eye(8, dtype=np.float32)[1]
+        self.s.embedding, self.s.seconds = mine, 2.
+        await self.say("小安，介紹一下你自己")
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.assertIsNotNone(self.session.profile.vector)
+        await self.say("那我們聊聊天氣吧")
+        self.assertEqual(self.wire.of("attention")[-1]["why"], "voice")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "那我們聊聊天氣吧")
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.s.embedding = other
+        await self.say("你今天晚餐想吃什麼")
+        self.assertEqual(self.wire.of("attention")[-1]["reason"], "other")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "那我們聊聊天氣吧")
+
+    async def test_noise_or_crowd_gets_unclear_reply_but_standby_stays_silent(self):
+        await self.say("")
+        self.assertFalse(self.wire.of("audio"))
+        await self.say("小安")
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        before = len(self.wire.of("audio"))
+        self.s.text, self.s.event, self.s.seconds = "啦啦", "BGM", 3.
+        await self.say("啦啦")
+        self.assertEqual(self.wire.of("attention")[-1]["reason"], "unclear")
+        self.assertGreater(len(self.wire.of("audio")), before)
+        self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("unclear"))
+        count = len(self.wire.of("assistant"))
+        await self.say("啦啦")
+        self.assertEqual(len(self.wire.of("assistant")), count)
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        await self.session.control({"type": "settings", "mode": "semantic"})
+        self.session.last_unclear = 0.
+        self.s.event, self.s.embedding, self.s.mixed = "Speech", np.eye(8, dtype=np.float32)[3], .1
+        self.session.profile.vector = np.eye(8, dtype=np.float32)[0] * .917 + np.eye(8, dtype=np.float32)[3] * .4
+        self.session.profile.vector /= np.linalg.norm(self.session.profile.vector)
+        self.session.profile.db = -20.
+        self.s.seconds = 3.
+        await self.say("這個那個大家都在講話")
+        self.assertEqual(self.wire.of("attention")[-1]["why"], "crowd")
+
+    async def test_openers_never_repeat_back_to_back(self):
+        picks = [self.session.pick("female", "zh", "filler:happy").text for _ in range(20)]
+        self.assertTrue(all(a != b for a, b in zip(picks, picks[1:])))
+
+    async def test_cantonese_pause_and_resume(self):
+        await self.say("小安，請用廣東話回答。")
+        self.assertEqual(self.session.language, "yue")
+        self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
+        await self.say("小安，講個笑話。")
+        self.assertEqual(self.s.lang, "yue")
+        for pause in ["妳休息一下，我們跟別人聊天。", "先等一下，我不要回話。", "先不用回答", "先旁聽"]:
+            before = len(self.wire.of("audio"))
+            await self.say(pause)
+            self.assertTrue(self.session.sleeping, pause)
+            await self.session.control({"type": "settings", "mode": "direct"})
+            await self.say("我叫別人")
+            self.assertEqual(len(self.wire.of("audio")), before)
+            self.assertFalse(self.session.memory.get("name"))
+            await self.say("小安")
+            self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("resume"))
+            self.assertFalse(self.session.sleeping)
+        await self.say("小安，我叫小明。")
+        self.b.streamed = False
+        await self.say("小安，唔好講廣東話，用中文回答。")
+        self.assertEqual(self.session.language, "zh")
+        self.assertEqual(self.session.memory.get("name"), "小明")
+        self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
+        self.assertFalse(getattr(self.b, "streamed", False))
+        self.assertEqual(introduction("叫我用中文"), "")
+        self.assertEqual(requested_language("講返中文"), "zh")
+        self.assertTrue(switch_only("講返中文"))
+        self.assertEqual(requested_language("用廣東話回答"), "yue")
+
+    async def test_profile_retrieval_and_clear(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.session.memory.close()
+            self.session.memory = mem = Memory(Path(folder), "a"*64)
+            await self.say("小安，我叫小明。")
+            self.assertEqual(mem.get("name"), "小明")
+            await self.session.control({"type": "played", "turn": self.session.epoch})
+            mem.save("我喜歡吃火鍋。", "記住了。")
+            for _ in range(5):
+                mem.save("旅行", "台南")
+            await self.say("小安，先休息一下。")
+            await self.session.close()
+            other = Memory(Path(folder), "b"*64)
+            self.assertFalse(other.get("name"))
+            other.close()
+            self.session = Conversation(self.wire, self.s, self.b, "female", vad=object(),
+                                        memory=Memory(Path(folder), "a"*64))
+            self.assertTrue(self.session.sleeping)
+            await self.say("小安，我是誰？")
+            self.assertIn("小明", self.wire.of("assistant")[-1]["text"])
+            await self.say("小安，火鍋呢？")
+            self.assertTrue(any("火鍋" in x["user"] for x in self.b.recall["turns"]))
+            await self.say("小安，清除所有記憶。")
+            await self.session.control({"type": "played", "turn": self.session.epoch})
+            self.assertEqual(self.session.memory.recent(), [])
+            self.assertFalse(self.session.memory.get("name"))
+        self.assertEqual(introduction("我叫什麼名字？"), "")
+        self.assertEqual(introduction("我是誰"), "")
+        self.assertEqual(introduction("我叫 Will。"), "Will")
+        self.assertEqual(friend_name("我朋友叫小華"), "小華")
+        self.assertEqual(introduction("我朋友叫小華"), "")
+
+    async def test_names_are_not_repeated_on_the_next_question(self):
+        await self.say("小安，我朋友叫小華。")
+        self.assertEqual(self.session.memory.friends(), ["小華"])
+        self.assertIn("小華", self.wire.of("assistant")[-1]["text"])
+        self.assertFalse(getattr(self.b, "streamed", False))
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.session.memory.save("我朋友叫小華。", "好的，你的朋友的名字是小華。")
+        await self.say("小安，今天天氣如何？")
+        self.assertTrue(self.b.streamed)
+        self.assertFalse(any("朋友" in turn["user"] or "朋友" in turn["reply"] for turn in self.b.recall["turns"]))
+        self.assertNotIn("朋友", self.wire.of("assistant")[-1]["text"])
+        self.b.streamed = False
+        await self.say("小安，我叫小明，請記住。")
+        self.assertEqual(self.session.memory.get("name"), "小明")
+        self.assertFalse(self.b.streamed)
+
+    async def test_more_news_only_after_another_addressed_turn(self):
+        await self.say("小安，今天有什麼新聞？")
+        await self.session.research
+        self.assertTrue(self.session.extra)
+        self.assertNotIn("update", self.wire.of("assistant")[-1]["text"])
+        await self.say("小安，講笑話。")
+        self.assertNotIn("update", self.wire.of("assistant")[-1]["text"])
+        self.assertNotIn("新聞", self.wire.of("assistant")[-1]["text"])
+        await self.say("繼續。")
+        self.assertIn("extra", self.b.results[0]["url"])
+        self.assertFalse(self.session.extra)
+
+    async def test_prepared_news_uses_no_second_inference_on_request(self):
+        async def summarize(messages, lang, results, **opts):
+            yield "補充報導已經整理好。" if "extra" in results[0]["url"] else "先說第一件事。"
+        with patch.object(self.b, "stream", summarize):
+            await self.say("小安，幫我查台積電的新聞。")
+            await self.session.research
+        self.assertEqual(self.session.digest[1], "補充報導已經整理好。")
+        self.b.streamed = False
+        await self.say("小安，剛才的新聞還有後續嗎？")
+        self.assertFalse(self.b.streamed)
+        self.assertEqual(self.wire.of("assistant")[-1]["text"], "補充報導已經整理好。")
+
+    async def test_trip_and_recap(self):
+        await self.say("小安，有什麼熱門旅遊景點？")
+        self.assertRegex(self.wire.of("assistant")[-1]["text"], "[台臺]南")
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        await self.say("小安，我們剛才聊了什麼？")
+        self.assertIn("旅遊", self.wire.of("assistant")[-1]["text"])
+
+    async def test_only_one_bridge_per_long_wait(self):
+        async def slow(*args, **opts):
+            await asyncio.sleep(.9)
+            yield "回答完了。"
+        with patch.object(self.b, "stream", slow), patch("conversation.FILLER_SECONDS", .01):
+            await self.say("小安，幫個忙。")
+        self.assertEqual([a["pcm"] for a in self.wire.of("audio")][:3],
+                         [b"\x12\x34", b"\x12\x34", b"\x30\x40"])
+
+    def test_attention_decisions_and_assets(self):
+        base = dict(mode="semantic", active=True, gap=0., named=False, noisy=False, garbled=False, seconds=2.)
+        self.assertEqual(attention.decide(sim=.6, **base)[0], "addressed")
+        self.assertEqual(attention.decide(sim=.5, **base)[0], "addressed")
+        self.assertEqual(attention.decide(sim=.5, **{**base, "gap": 15.})[0], "classify")
+        self.assertEqual(attention.decide(sim=.2, **base)[0], "other")
+        self.assertEqual(attention.decide(sim=.2, **{**base, "garbled": True})[0], "unclear")
+        self.assertEqual(attention.decide(sim=None, **{**base, "active": False, "noisy": True})[0], "other")
+        self.assertEqual(attention.decide(sim=.4, mixed=True, **{**base, "seconds": 3.})[0], "unclear")
+        self.assertEqual(attention.decide(sim=None, **base)[0], "classify")
+        self.assertEqual(attention.decide(sim=.9, **{**base, "named": True})[0], "other")
+        for lang in ("zh", "en"):
+            self.assertEqual(len(FILLERS[lang]), 10)
+            for tag in "phas":
+                self.assertGreaterEqual(sum(tag in t for _, t in FILLERS[lang]), 4)
+            self.assertEqual(len(PROMPTS[lang]["offline"]), 10)
+        self.assertEqual(news_topic("幫我查一下台積電的最新新聞"), "台積電")
+        self.assertEqual(news_topic("今天有什麼新聞？"), "")
+        self.assertEqual(news_topic("tell me the latest news about Nvidia"), "Nvidia")
+
+    def test_wake_prefix_and_phrase_splitting(self):
+        self.assertEqual(addressed_text("Hey, Xiao An! What's up?"), (True, "What's up?"))
+        self.assertEqual(addressed_text("Hey Nova, let's talk."), (True, "let's talk."))
+        self.assertEqual(addressed_text("小恩，幫我查一下台北天氣。"), (True, "幫我查一下台北天氣。"))
+        self.assertEqual(addressed_text("小恩，你的包裹到了。"), (False, "小恩，你的包裹到了。"))
+        self.assertEqual(addressed_text("他說小安，你覺得呢"), (False, "他說小安，你覺得呢"))
+        self.assertEqual(split_phrase("你好啊。剩餘"), ("", "你好啊。剩餘"))
+        self.assertEqual(split_phrase("今天很開心。接下來"), ("今天很開心。", "接下來"))
+        self.assertTrue(wants_stop("請停止"))
+        self.assertTrue(wants_stop("不要講了"))
+        self.assertFalse(wants_stop("今天有什麼新聞"))
+
+    async def test_news_and_jokes_keep_going_until_stop(self):
+        await self.say("小安，講個笑話。")
+        self.assertTrue(self.session.hold_floor)
+        self.session.output_pending = True
+        job = asyncio.create_task(asyncio.sleep(30))
+        self.session.task = job
+        self.s.text = "今天天氣如何"
+        await self.session.consider_stop(np.zeros(512, dtype=np.float32))
+        self.assertFalse(job.done())
+        self.assertFalse(self.wire.of("clear"))
+        self.s.text = "請停止"
+        await self.session.consider_stop(np.zeros(512, dtype=np.float32))
+        self.assertTrue(job.done())
+        self.assertTrue(self.wire.of("clear"))
+        self.assertTrue(any(item["text"].startswith("stop") for item in self.wire.of("assistant")))
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.assertFalse(self.session.hold_floor)
+
+    async def test_music_waits_then_plays_a_saved_skill(self):
+        class Stub:
+            def interpret(self, text):
+                if "新聞" in text and "播" in text:
+                    return {"skill": "news"}
+                if "播放" in text:
+                    return {"skill": "title", "query": "七里香"}
+                if "播音樂" in text:
+                    return {"skill": "saved"}
+                return None
+
+            def choose(self):
+                return None
+
+            def cached(self, _query):
+                return None
+
+            def find_popular(self):
+                return {"title": "Supernova", "file": "x.wav"}
+
+            def find_title(self, query):
+                return {"title": query, "file": "x.wav"}
+
+            def find_breaking(self):
+                return {"title": "BBC bulletin", "file": "n.wav"}
+
+            def render(self, _track, start=0, seconds=300):
+                return b"\x01\x02" * 20
+
+        self.session.music = Stub()
+        await self.say("小安，播音樂")
+        await self.session.fetch
+        texts = [item["text"] for item in self.wire.of("assistant")]
+        self.assertTrue(any(item.startswith("music_fetch") for item in texts))
+        self.assertNotIn("Supernova", texts[-1])
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.assertTrue(any(item["text"].startswith("music_ready") for item in self.wire.of("assistant")))
+        self.assertIsNotNone(self.session.armed)
+        await self.say("好")
+        self.assertIn("Supernova", self.wire.of("assistant")[-1]["text"])
+        self.assertTrue(any(b"\x01\x02" in item["pcm"] for item in self.wire.of("audio")))
+        self.b.streamed = False
+        await self.say("小安，播新聞")
+        await self.session.fetch
+        self.assertTrue(any(item["text"].startswith("news_fetch") for item in self.wire.of("assistant")))
+        self.assertFalse(self.session.hold_floor)
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.assertTrue(self.session.hold_floor)
+        self.assertTrue(any(item["text"].startswith("news_ready") for item in self.wire.of("assistant")))
+        self.assertFalse(self.b.streamed)
+
+
+if __name__ == "__main__":
+    unittest.main()

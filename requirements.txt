@@ -1,0 +1,6 @@
+aiohttp>=3.12,<4
+numpy==1.26.4
+sherpa-onnx==1.13.8
+zhconv==1.4.3
+defusedxml==0.7.1
+yt-dlp>=2025.10.14

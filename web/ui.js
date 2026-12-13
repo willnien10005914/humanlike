@@ -1,0 +1,465 @@
+import {cancelCue, cue, prepareOffline, waitInterval} from "/offline.js";
+
+const byId = (id) => document.getElementById(id);
+const stage = document.querySelector(".stage");
+const login = byId("login"), code = byId("code"), voice = byId("voice");
+const mute = byId("mute"), end = byId("end"), notice = byId("notice");
+const transcript = byId("transcript");
+const mode = byId("attention-mode"), tone = byId("style"), speed = byId("speed");
+const labels = {
+  offline: ["準備通話", "進入通話後，說「小安」就能開始聊天。"],
+  connecting: ["連線中", "正在準備麥克風，並連到 Jetson。"],
+  reconnecting: ["連線中斷 · 正在重連", "斷線時的話不會送出，連回來後請再說一次。"],
+  standby: ["旁聽中", "要跟我說話時，叫我「小安」。"],
+  ready: ["等待你說話", "這一輪可以直接接著說，不用再叫我。"],
+  listening: ["聆聽中", "你可以自然地說話，不用按住按鈕。"],
+  thinking: ["思考中", "小安正在 Jetson 上組織回覆。"],
+  searching: ["查資料中", "小安正在查找外部資訊。"],
+  speaking: ["小安說話中", "你可以直接插話。"],
+  muted: ["麥克風已靜音", "取消靜音後，說「小安」重新開始。"],
+};
+const attentionHints = {
+  wake: "還沒喚醒，或對話視窗已結束。說「小安」就能開始。",
+  semantic: "不用叫名字，小安會判斷這句話是否是對它說的。",
+  direct: "直接對話已開啟；小安不會過濾旁人談話。",
+  other: "這句聽起來像是在跟別人說話。可以叫「小安」來確認。",
+  unclear: "剛才沒有聽清楚，請靠近麥克風再試一次。",
+  paused: "小安已暫停回覆。說「小安」可以繼續。",
+};
+let call = null;
+let lastLine = null;
+
+function state(name) {
+  if (!Object.hasOwn(labels, name)) return;
+  stage.dataset.state = name;
+  byId("status").textContent = labels[name][0];
+  byId("hint").textContent = (name === "standby" || (name === "ready" && mode.value === "direct"))
+    ? attentionHints[call?.attention] || labels[name][1] : labels[name][1];
+  if (name !== "listening") stage.style.setProperty("--level", ".05");
+}
+
+function message(text) {
+  notice.hidden = !text;
+  notice.textContent = text || "";
+}
+
+function send(c, data) {
+  if (c.ws?.readyState === WebSocket.OPEN) c.ws.send(JSON.stringify(data));
+}
+
+function settings() {
+  return {voice: voice.value, style: tone.value, speed: Number(speed.value), mode: mode.value};
+}
+
+async function memoryKey() {
+  const hex = bytes => Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+  const phrase = byId("memory").value;
+  if (phrase) {
+    const bytes = new TextEncoder().encode(`humanlike:memory:${phrase}`);
+    return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+  }
+  const key = hex(crypto.getRandomValues(new Uint8Array(32)));
+  try {
+    const saved = localStorage.getItem("humanlike-memory");
+    if (saved) return saved;
+    localStorage.setItem("humanlike-memory", key);
+  } catch { /* Private browsers may only retain memory until the tab closes. */ }
+  return key;
+}
+
+function language(c, data) {
+  c.language = ["en", "yue"].includes(data.language) ? data.language : "zh";
+  byId("cantonese").hidden = c.language !== "yue";
+  voice.disabled = c.language === "yue";
+}
+
+function seconds(ms) {
+  return Number.isFinite(ms) ? `${(ms / 1000).toFixed(2)} s` : "—";
+}
+
+function renderPerf(c) {
+  const m = c.metrics;
+  for (const key of ["asr", "attention", "retrieval", "search", "llm", "tts", "buffer"]) {
+    byId(`metric-${key}`).textContent = seconds(m[key]);
+  }
+  byId("metric-network").textContent = seconds(c.rtt);
+  byId("metric-voice").textContent = Number.isFinite(m.similarity)
+    ? `${m.similarity.toFixed(2)} / ${Number.isFinite(m.volume_gap) ? `${m.volume_gap > 0 ? "+" : ""}${m.volume_gap.toFixed(1)} dB` : "—"}` : "—";
+  byId("metric-recording").textContent = `${seconds(m.recording)} / ${seconds(m.vad_silence)}`;
+  byId("metric-answer").textContent = `${seconds(m.first_audio)} / ${seconds(m.answer)}`;
+  const names = {asr: "錄音後的語音辨識", attention: "注意力判斷", search: "外部搜尋",
+    llm: "LLM 首字推論", tts: "首段語音合成"};
+  const slowest = Object.keys(names).filter((key) => Number.isFinite(m[key]))
+    .sort((a, b) => m[b] - m[a])[0];
+  let summary = "說一句話，就能看到錄音、網路和本機推論各花多久。";
+  if (slowest) summary = `已量到的最慢伺服器步驟：${names[slowest]}（${seconds(m[slowest])}）。`;
+  if (c.dropped) summary += ` 手機端偵測到 ${c.dropped} 個音訊封包因網路積壓未送出。`;
+  else if (c.rtt > 350) summary += " 網路往返也偏高。";
+  byId("perf-summary").textContent = summary;
+}
+
+function voiceCue(c, kind, after) {
+  if (c.attention === "paused" || c.muted) return;
+  cue(c, kind, {voice: voice.value, speed: Number(speed.value), language: c.language},
+    message, after);
+}
+
+function repeatOffline(c) {
+  if (call !== c || c.online) return;
+  c.cueTimer = setTimeout(() => {
+    if (call === c && !c.online) voiceCue(c, "waiting", () => repeatOffline(c));
+  }, waitInterval());
+}
+
+function retry(c) {
+  clearTimeout(c.connectionTimer);
+  clearInterval(c.heartbeat);
+  clearTimeout(c.retryTimer);
+  const old = c.ws;
+  c.ws = null;
+  if (old && old.readyState < WebSocket.CLOSING) old.close();
+  if (call !== c) return;
+  if (!c.startedOnce) {
+    stop(c, "連不到 Jetson。請確認 Pinggy 網址仍然有效。");
+    return;
+  }
+  if (c.online) {
+    c.online = false;
+    c.rate = 0;
+    c.work = false;
+    c.rtt = undefined;
+    renderPerf(c);
+    clearAudio(c);
+    state("reconnecting");
+    message(c.language === "en" ? "I'm offline. Trying to reconnect." : "我目前離線，正在重新連線。");
+    voiceCue(c, "lost", () => repeatOffline(c));
+  }
+  const delay = Math.min(8000, 1000 * (2 ** c.retries++));
+  c.retryTimer = setTimeout(() => { if (call === c) connect(c); }, delay);
+}
+
+function connect(c) {
+  const url = new URL("/voice", location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = c.ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    if (call === c && c.ws === ws) send(c, {
+      type: "start", code: c.secret, memory: c.memory, ...settings(), language: c.language, muted: c.muted,
+    });
+  };
+  ws.onmessage = (e) => {
+    if (call === c && c.ws === ws) receive(c, e);
+  };
+  ws.onclose = () => { if (call === c && c.ws === ws) retry(c); };
+  c.connectionTimer = setTimeout(() => { if (call === c && c.ws === ws) retry(c); }, 10000);
+}
+
+function heartbeat(c) {
+  const now = performance.now();
+  if (now - c.lastPong > 7500) {
+    retry(c);
+    return;
+  }
+  c.pingId++;
+  c.pingSent = now;
+  send(c, {type: "ping", id: c.pingId});
+  if (c.work && !c.sources.size && !c.cue && !c.warned && now - c.lastProgress > 12000) {
+    c.warned = true;
+    voiceCue(c, "waiting");
+  }
+}
+
+function paintLine(type, text, turn) {
+  transcript.querySelector(".placeholder")?.remove();
+  if (type !== "assistant" || lastLine?.turn !== turn || lastLine.type !== type) {
+    const row = document.createElement("p"), who = document.createElement("span");
+    const span = document.createElement("span");
+    who.className = "speaker";
+    who.textContent = type === "user" ? "你" : "小安";
+    row.append(who, span);
+    transcript.append(row);
+    lastLine = {type, turn, span};
+    while (transcript.childElementCount > 40) transcript.firstElementChild.remove();
+  }
+  lastLine.span.textContent = text;
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
+function showSources(items) {
+  const row = document.createElement("p");
+  row.textContent = "來源：";
+  items.forEach((item, index) => {
+    if (!/^https?:\/\//i.test(item.url)) return;
+    const link = document.createElement("a");
+    link.href = item.url;
+    link.textContent = `[${index + 1}] ${item.title}`;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    row.append(link, " ");
+  });
+  transcript.append(row);
+}
+
+function clearAudio(c) {
+  clearTimeout(c.ackTimer);
+  for (const source of c.sources) {
+    source.onended = null;
+    try { source.stop(); } catch {}
+    source.disconnect();
+  }
+  c.sources.clear();
+  c.next = 0;
+  c.finished = false;
+}
+
+function finishIfPlayed(c) {
+  if (c.finished && !c.sources.size) {
+    c.finished = false;
+    const turn = c.turn;
+    const settle = Math.max(.05, Math.min(.25, c.audio.outputLatency || .05));
+    c.ackTimer = setTimeout(() => {
+      if (call === c && c.online && c.turn === turn) send(c, {type: "played", turn});
+    }, settle * 1000);
+  }
+}
+
+function play(c, pcm) {
+  if (pcm.byteLength < 6 || (pcm.byteLength - 4) % 2 !== 0 || !c.rate || c.muted) return;
+  const data = new DataView(pcm);
+  if (data.getUint32(0, true) !== c.turn) return;
+  if (c.cue) cancelCue(c);
+  c.lastProgress = performance.now();
+  state("speaking");
+  const buffer = c.audio.createBuffer(1, (pcm.byteLength - 4) / 2, c.rate);
+  const out = buffer.getChannelData(0);
+  for (let i = 0; i < out.length; i++) out[i] = data.getInt16(4 + 2 * i, true) / 32768;
+  const source = c.audio.createBufferSource();
+  source.buffer = buffer;
+  source.connect(c.audio.destination);
+  source.onended = () => {
+    source.disconnect();
+    c.sources.delete(source);
+    if (c.finished) finishIfPlayed(c);
+    else if (!c.sources.size && !c.muted && stage.dataset.state === "speaking") {
+      state(c.waitState);
+    }
+  };
+  c.sources.add(source);
+  if (c.next < c.audio.currentTime) c.next = c.audio.currentTime + .055;
+  if (c.metrics.buffer === undefined) {
+    c.metrics.buffer = Math.max(0, (c.next - c.audio.currentTime) * 1000);
+    renderPerf(c);
+  }
+  source.start(c.next);
+  c.next += buffer.duration;
+}
+
+function stop(c, error) {
+  if (call !== c) return;
+  call = null;
+  clearTimeout(c.connectionTimer);
+  clearTimeout(c.retryTimer);
+  clearInterval(c.heartbeat);
+  cancelCue(c);
+  clearAudio(c);
+  if (c.ws && c.ws.readyState < WebSocket.CLOSING) c.ws.close();
+  c.capture?.disconnect();
+  c.stream?.getTracks().forEach((track) => track.stop());
+  if (c.audio?.state !== "closed") c.audio?.close().catch(() => {});
+  login.hidden = false;
+  language(c, {});
+  byId("applied").hidden = true;
+  clearTimeout(c.appliedTimer);
+  byId("start").disabled = false;
+  mute.disabled = end.disabled = true;
+  mute.setAttribute("aria-pressed", "false");
+  mute.textContent = "靜音";
+  state("offline");
+  message(error);
+}
+
+function receive(c, event) {
+  if (call !== c) return;
+  if (event.data instanceof ArrayBuffer) {
+    play(c, event.data);
+    return;
+  }
+  const data = JSON.parse(event.data);
+  switch (data.type) {
+    case "started":
+      clearTimeout(c.connectionTimer);
+      clearInterval(c.heartbeat);
+      const reconnect = c.startedOnce;
+      c.startedOnce = c.online = true;
+      c.retries = 0;
+      c.rate = data.rate;
+      language(c, data);
+      c.attention = data.paused ? "paused" : mode.value;
+      c.lastPong = performance.now();
+      c.pingId = 0;
+      c.turn = 0;
+      c.perfTurn = null;
+      if (!reconnect) transcript.replaceChildren();
+      lastLine = null;
+      login.hidden = true;
+      mute.disabled = false;
+      cancelCue(c);
+      prepareOffline();
+      state("standby");
+      if (reconnect) {
+        message(c.language === "en" ? "Reconnected. Please say that again." : "已重新連線，剛才未送出的話請再說一次。");
+        voiceCue(c, "back");
+      }
+      heartbeat(c);
+      c.heartbeat = setInterval(() => heartbeat(c), 2000);
+      break;
+    case "error":
+      if (c.startedOnce && !data.permanent) retry(c);
+      else stop(c, data.text);
+      break;
+    case "pong":
+      c.lastPong = performance.now();
+      if (data.id === c.pingId) {
+        c.rtt = c.lastPong - c.pingSent;
+        renderPerf(c);
+      }
+      break;
+    case "applied": {
+      const styles = {polite: "禮貌", annoyed: "有點不悅", happy: "開心", sad: "悲傷"};
+      const modes = {wake: "喚醒後對話", semantic: "免喚醒・語意判斷", direct: "直接對話"};
+      const el = byId("applied");
+      el.textContent = `已套用：${styles[data.style] || ""}、${Number(data.speed).toFixed(2)}×、${modes[data.mode] || ""}。從下一句回覆開始生效，不需要重連。`;
+      el.hidden = false;
+      clearTimeout(c.appliedTimer);
+      c.appliedTimer = setTimeout(() => { el.hidden = true; }, 6000);
+      break;
+    }
+    case "attention":
+      c.attention = data.reason;
+      if (stage.dataset.state === "standby" || stage.dataset.state === "ready") state(stage.dataset.state);
+      break;
+    case "perf":
+      if (c.perfTurn !== data.turn) {
+        c.perfTurn = data.turn;
+        c.metrics = {};
+      }
+      Object.assign(c.metrics, data.values);
+      renderPerf(c);
+      break;
+    case "state":
+      if (data.value === "thinking" || data.value === "searching") c.waitState = data.value;
+      state(data.value);
+      break;
+    case "begin":
+      language(c, data);
+      c.work = true;
+      c.warned = false;
+      c.lastProgress = performance.now();
+      message("");
+      if (c.turn !== data.turn) clearAudio(c);
+      c.turn = data.turn;
+      c.waitState = "thinking";
+      break;
+    case "clear":
+      c.work = false;
+      if (c.cue) cancelCue(c);
+      clearAudio(c);
+      c.turn = data.turn;
+      c.waitState = "thinking";
+      break;
+    case "end_audio":
+      if (c.turn === data.turn) { c.work = false; c.finished = true; finishIfPlayed(c); }
+      break;
+    case "forgotten":
+      transcript.replaceChildren();
+      lastLine = null;
+      break;
+    case "user":
+    case "assistant":
+      c.lastProgress = performance.now();
+      paintLine(data.type, data.text, data.turn);
+      break;
+    case "sources":
+      c.waitState = "thinking";
+      if (stage.dataset.state === "searching") state("thinking");
+      showSources(data.items);
+      break;
+    case "notice":
+      c.work = false;
+      message(data.text);
+      if (data.kind === "temporary" && !c.sources.size && !c.warned) voiceCue(c, "waiting");
+      break;
+  }
+}
+
+login.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (call) return;
+  if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
+    message("請用新版 Safari 或 Chrome 開啟 HTTPS 網址，才能使用麥克風。");
+    return;
+  }
+  const c = {muted: false, turn: 0, rate: 0, next: 0, finished: false, waitState: "thinking", sources: new Set(),
+    secret: code.value.trim(), online: false, startedOnce: false, retries: 0, language: "zh", metrics: {}, dropped: 0};
+  call = c;
+  message("");
+  renderPerf(c);
+  state("connecting");
+  byId("start").disabled = true;
+  end.disabled = false;
+  try {
+    c.audio = new AudioContext({latencyHint: "interactive"});
+    // Initiate audio unlock and mic permission from the same tap on mobile.
+    const unlock = c.audio.resume().then(() => true, () => false);
+    const stream = await navigator.mediaDevices.getUserMedia({video: false, audio: {
+      channelCount: {ideal: 1}, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+    }});
+    if (call !== c) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    c.stream = stream;
+    if (!await unlock) throw new Error("AudioContext did not start");
+    await c.audio.audioWorklet.addModule("/audio.js");
+    if (call !== c) return;
+    c.capture = new AudioWorkletNode(c.audio, "voice-capture");
+    c.mic = c.audio.createMediaStreamSource(stream);
+    c.mic.connect(c.capture).connect(c.audio.destination);
+    stream.getAudioTracks()[0].onended = () => stop(c, "麥克風已中斷，請重新連線。");
+    c.capture.port.onmessage = ({data}) => {
+      if (call !== c || c.muted || !c.rate || c.cue || c.ws?.readyState !== WebSocket.OPEN) return;
+      if (c.ws.bufferedAmount > 8192) { c.dropped++; return; }
+      c.ws.send(data.buffer);
+      if (stage.dataset.state === "listening") {
+        stage.style.setProperty("--level", Math.min(1, data.level * 10).toFixed(2));
+      }
+    };
+    c.memory = await memoryKey();
+    await prepareOffline();
+    if (call === c) connect(c);
+  } catch (error) {
+    console.warn("Voice setup:", error.name, error.message);
+    stop(c, error.name === "NotAllowedError" ? "請允許這個網站使用麥克風。" :
+      error.name === "NotFoundError" ? "找不到可使用的麥克風。" :
+      "無法啟用語音通話，請檢查麥克風與瀏覽器。");
+  }
+});
+
+for (const el of [voice, tone, mode, speed]) {
+  el.addEventListener("change", () => { if (call?.online) send(call, {type: "settings", ...settings()}); });
+}
+speed.addEventListener("input", () => { byId("speed-value").value = `${Number(speed.value).toFixed(2)}×`; });
+mute.addEventListener("click", () => {
+  const c = call;
+  if (!c?.startedOnce) return;
+  c.muted = !c.muted;
+  mute.setAttribute("aria-pressed", String(c.muted));
+  mute.textContent = c.muted ? "取消靜音" : "靜音";
+  if (c.muted) { c.work = false; clearAudio(c); }
+  send(c, {type: "mute", value: c.muted});
+});
+end.addEventListener("click", () => { if (call) stop(call); });
+window.addEventListener("pagehide", () => { if (call) stop(call); });
+prepareOffline();
+byId("start").disabled = false;

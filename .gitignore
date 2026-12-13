@@ -1,0 +1,6 @@
+.venv/
+.runtime/
+models/
+__pycache__/
+.env
+*.wav

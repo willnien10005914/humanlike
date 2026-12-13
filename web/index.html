@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#11141c">
+  <title>小安 · 即時語音</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/ui.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><strong>小安</strong><span>即時語音</span></div>
+    <div class="local"><i></i> Jetson 本機推論</div>
+  </header>
+  <main>
+    <section class="stage" data-state="offline" aria-labelledby="status">
+      <div class="ambient" aria-hidden="true"></div>
+      <div class="orb" aria-hidden="true"><div class="surface"></div><div class="glow"></div></div>
+      <div class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+      <h1 id="status" aria-live="polite" aria-atomic="true">準備通話</h1>
+      <p class="hint" id="hint">進入通話後，說「小安」就能開始聊天。</p>
+    </section>
+    <p id="notice" role="alert" hidden></p>
+    <form id="login">
+      <label for="code">連線碼</label>
+      <div class="login-row">
+        <input id="code" type="password" maxlength="128" placeholder="輸入 Jetson 連線碼"
+               required autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button id="start" type="submit" class="primary" disabled>開始通話</button>
+      </div>
+      <details class="hint">
+        <summary>Jetson 記憶 · 預設限這個網址和瀏覽器</summary>
+        <p>只保存已接受的對話文字與名字，不保存錄音。換網址或裝置時，從第一次通話起都輸入同一組私人記憶碼。可說「清除所有記憶」。</p>
+        <div class="login-row">
+          <input id="memory" type="password" aria-label="私人記憶碼" minlength="12" maxlength="128"
+                 placeholder="選填：自訂 12 字以上記憶碼" autocomplete="off">
+        </div>
+      </details>
+    </form>
+    <div class="controls">
+      <div class="voices">
+        <label for="voice">聲音</label>
+        <select id="voice"><option value="female">女聲</option><option value="male">男聲</option></select>
+      </div>
+      <button id="mute" type="button" aria-pressed="false" disabled>靜音</button>
+      <button id="end" type="button" class="hangup" disabled>結束通話</button>
+    </div>
+    <div class="settings">
+      <label>語意情緒
+        <select id="style">
+          <option value="polite">禮貌</option><option value="annoyed">有點不悅</option>
+          <option value="happy">開心</option><option value="sad">悲傷</option>
+        </select>
+      </label>
+      <label>注意力
+        <select id="attention-mode">
+          <option value="wake">喚醒後對話</option>
+          <option value="semantic">免喚醒・語意判斷</option>
+          <option value="direct">直接對話・不過濾</option>
+        </select>
+      </label>
+      <label class="speed">說話速度 <output id="speed-value" for="speed">1.00×</output>
+        <input id="speed" type="range" min="0.75" max="1.40" value="1.00" step="0.05">
+      </label>
+    </div>
+    <p class="hint" id="applied" role="status" hidden></p>
+    <p class="hint" id="cantonese" hidden>廣東話 · 本機粵語單一聲線。說「換成國語」可切回。</p>
+    <details class="transcript">
+      <summary>對話文字</summary>
+      <div id="transcript" role="log"><p class="placeholder">小安只會顯示它打算回覆的對話。</p></div>
+    </details>
+    <details class="transcript performance">
+      <summary>反應時間分析</summary>
+      <p class="hint" id="perf-summary">說一句話，就能看到錄音、網路和本機推論各花多久。</p>
+      <dl id="perf">
+        <dt>錄音區段／句尾靜音設定</dt><dd id="metric-recording">—</dd>
+        <dt>手機 ↔ Jetson 網路往返</dt><dd id="metric-network">—</dd>
+        <dt>本機辨識 ASR</dt><dd id="metric-asr">—</dd>
+        <dt>注意力判斷</dt><dd id="metric-attention">—</dd>
+        <dt>聲紋相似度／音量差</dt><dd id="metric-voice">—</dd>
+        <dt>本機對話記憶檢索</dt><dd id="metric-retrieval">—</dd>
+        <dt>網路搜尋／新聞</dt><dd id="metric-search">—</dd>
+        <dt>本機 LLM 首字</dt><dd id="metric-llm">—</dd>
+        <dt>首段語音合成 TTS</dt><dd id="metric-tts">—</dd>
+        <dt>判定句尾 → 首音／正式回覆</dt><dd id="metric-answer">—</dd>
+        <dt>手機首段音訊排程</dt><dd id="metric-buffer">—</dd>
+      </dl>
+      <p class="hint">網路是往返估計；錄音區段包含說話時間。推論可能重疊，不應直接加總。</p>
+    </details>
+  </main>
+  <footer>可說「用廣東話回答」、「用英文回答」或「先休息一下」。叫「小安」繼續。</footer>
+</body>
+</html>
