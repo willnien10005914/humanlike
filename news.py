@@ -40,7 +40,7 @@ GOOGLE = {
 
 def google_search(topic, lang):
     hl, gl, ceid = {"zh": ("zh-TW", "TW", "TW:zh-Hant"), "yue": ("zh-HK", "HK", "HK:zh-Hant"),
-                    "en": ("en-US", "US", "US:en")}[lang]
+                    "en": ("en-US", "US", "US:en")}.get(lang, ("zh-TW", "TW", "TW:zh-Hant"))
     return f"https://news.google.com/rss/search?q={quote(topic)}&hl={hl}&gl={gl}&ceid={ceid}"
 
 
@@ -141,7 +141,7 @@ class News:
 
     async def retrieve(self, topic, lang, search, *, extra=False):
         custom = os.getenv("NEWS_RSS_URL")
-        catalog = ((None, custom),) if custom else tuple(FEEDS[lang]) + tuple(GOOGLE[lang])
+        catalog = ((None, custom),) if custom else tuple(FEEDS.get(lang, FEEDS["zh"])) + tuple(GOOGLE.get(lang, GOOGLE["zh"]))
         if topic and not custom:
             catalog += (("topic", google_search(topic, lang)),)
         batches = await asyncio.gather(*(self.feed(url) for _, url in catalog), return_exceptions=True)

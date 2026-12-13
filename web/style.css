@@ -32,7 +32,7 @@ main { width: min(100% - 32px, 480px); margin: auto; padding: 10px 0 }
 .stage[data-state="reconnecting"] { --glow: #ffc281; --halo: #674333 }
 .stage[data-state="ready"], .stage[data-state="listening"] { --glow: #7cebdc; --halo: #245964 }
 .stage[data-state="thinking"], .stage[data-state="searching"] { --glow: #d3a5ff; --halo: #543780 }
-.stage[data-state="speaking"] { --glow: #8db4ff; --halo: #2f4c99 }
+.stage[data-state="speaking"], .stage[data-state="playing"] { --glow: #8db4ff; --halo: #2f4c99 }
 .ambient {
   position: absolute; width: 280px; height: 280px; top: 5%; border-radius: 50%;
   background: var(--halo); filter: blur(56px); opacity: .48; z-index: -1;
@@ -57,15 +57,22 @@ main { width: min(100% - 32px, 480px); margin: auto; padding: 10px 0 }
 [data-state="muted"] .orb { opacity: .5 }
 .meter { margin-top: 21px; display: flex; align-items: center; gap: 5px; height: 22px }
 .meter i { width: 3px; height: 6px; border-radius: 4px; background: var(--glow); opacity: .66 }
-[data-state="speaking"] .meter i, [data-state="listening"] .meter i { animation: wave .7s ease-in-out infinite alternate }
+[data-state="speaking"] .meter i, [data-state="playing"] .meter i, [data-state="listening"] .meter i { animation: wave .7s ease-in-out infinite alternate }
 .meter i:nth-child(2n) { animation-delay: -.42s }
 .meter i:nth-child(3n) { animation-delay: -.22s }
 @keyframes spin { to { transform: rotate(360deg) } }
 @keyframes wave { to { height: 17px } }
 h1 { margin: 8px 0 0; font-size: 1.37rem; letter-spacing: .03em }
 .hint { margin: 8px 0 0; font-size: .86rem; line-height: 1.6 }
+#download { width: min(100%, 280px); margin-top: 12px }
+.download-track { height: 8px; margin-top: 6px; border-radius: 99px; background: #ffffff18; overflow: hidden }
+#download-bar { display: block; height: 100%; width: 0; background: #8db4ff; border-radius: inherit }
 form, .controls, .transcript { margin-top: 15px }
-.login-row, .controls { display: flex; gap: 8px }
+.login-row, .controls, .actions { display: flex; gap: 8px }
+.actions { margin-top: 8px }
+.actions button { flex: 1 }
+#composer { display: flex; gap: 8px; margin-top: 10px }
+#composer input { flex: 1 }
 .login-row { margin-top: 5px }
 input, select, button {
   font: inherit; color: inherit; border: 1px solid #ffffff24; background: #1d2230;

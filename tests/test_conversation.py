@@ -9,7 +9,10 @@ from unittest.mock import patch
 import numpy as np
 
 import attention
-from conversation import Conversation, addressed_text, requested_language, split_phrase, switch_only, wants_stop
+from conversation import (
+    Conversation, addressed_text, polish, requested_language, split_phrase, switch_only,
+    wants_media_stop, wants_stop,
+)
 from engines import FILLERS, PROMPTS, VOICES, Clip, Offline, Recognized, Voice, news_topic
 from memory import Memory, friend_name, introduction
 
@@ -288,6 +291,33 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requested_language("講返中文"), "zh")
         self.assertTrue(switch_only("講返中文"))
         self.assertEqual(requested_language("用廣東話回答"), "yue")
+        self.assertEqual(requested_language("你會說台語嗎"), "nan")
+        self.assertEqual(requested_language("你會講閩南語嗎"), "nan")
+        self.assertEqual(requested_language("用台語回答"), "nan")
+        self.assertEqual(requested_language("請用臺語"), "nan")
+        self.assertTrue(switch_only("你會說台語嗎"))
+        self.assertTrue(switch_only("請用閩南語"))
+        self.assertEqual(requested_language("換成國語"), "zh")
+        self.assertEqual(requested_language("用中文回答"), "zh")
+        self.assertEqual(requested_language("用英文回答"), "en")
+        self.assertEqual(requested_language("不要講台語，用廣東話"), "yue")
+        self.assertEqual(requested_language("不要講台語"), "zh")
+        self.assertIsNone(requested_language("今天的台語新聞"))
+
+    async def test_taiwanese_switches_and_returns(self):
+        await self.say("小安，你會說台語嗎？")
+        self.assertEqual(self.session.language, "nan")
+        self.assertTrue(any(event["language"] == "nan" for event in self.wire.of("begin")))
+        self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
+        await self.say("小安，用中文回答。")
+        self.assertEqual(self.session.language, "zh")
+        await self.say("小安，用英文回答。")
+        self.assertEqual(self.session.language, "en")
+        await self.say("小安，用廣東話回答。")
+        self.assertEqual(self.session.language, "yue")
+        await self.say("小安，請用閩南語。")
+        self.assertEqual(self.session.language, "nan")
+        self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
 
     async def test_profile_retrieval_and_clear(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -408,6 +438,12 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(wants_stop("請停止"))
         self.assertTrue(wants_stop("不要講了"))
         self.assertFalse(wants_stop("今天有什麼新聞"))
+        self.assertTrue(wants_media_stop("請停止"))
+        self.assertTrue(wants_media_stop("please stop"))
+        self.assertFalse(wants_media_stop("不要講了"))
+        self.assertEqual(polish("我知道了哦", "zh"), "我知道了。")
+        self.assertEqual(polish("好的喔～", "zh"), "好的。")
+        self.assertEqual(polish("Hello.", "en"), "Hello.")
 
     async def test_news_and_jokes_keep_going_until_stop(self):
         await self.say("小安，講個笑話。")
@@ -444,13 +480,13 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             def cached(self, _query):
                 return None
 
-            def find_popular(self):
+            def find_popular(self, on_progress=None):
                 return {"title": "Supernova", "file": "x.wav"}
 
-            def find_title(self, query):
+            def find_title(self, query, on_progress=None):
                 return {"title": query, "file": "x.wav"}
 
-            def find_breaking(self):
+            def find_breaking(self, on_progress=None):
                 return {"title": "BBC bulletin", "file": "n.wav"}
 
             def render(self, _track, start=0, seconds=300):
@@ -467,6 +503,8 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.session.armed)
         await self.say("好")
         self.assertIn("Supernova", self.wire.of("assistant")[-1]["text"])
+        self.assertTrue(self.session.hold_floor)
+        self.assertTrue(any(item.get("label", "").startswith("正在播放") for item in self.wire.of("download")))
         self.assertTrue(any(b"\x01\x02" in item["pcm"] for item in self.wire.of("audio")))
         self.b.streamed = False
         await self.say("小安，播新聞")
@@ -477,6 +515,96 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.session.hold_floor)
         self.assertTrue(any(item["text"].startswith("news_ready") for item in self.wire.of("assistant")))
         self.assertFalse(self.b.streamed)
+
+    async def test_jokes_change_and_a_ready_song_is_mentioned_first(self):
+        self.b.streamed = False
+        seen = set()
+        for _ in range(8):
+            await self.say("小安，再講一個笑話")
+            seen.add(self.wire.of("assistant")[-1]["text"])
+        self.assertFalse(self.b.streamed)
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertTrue(self.session.hold_floor)
+        self.assertFalse(any("喵" in text for text in seen))
+        self.session.pending_offer = {"kind": "music", "track": {"title": "Numb", "file": "x.wav"}, "lang": "zh"}
+        self.b.streamed = False
+        await self.say("小安，今天天氣如何？")
+        texts = [item["text"] for item in self.wire.of("assistant")]
+        self.assertTrue(any(item.startswith("music_ready") for item in texts))
+        self.assertTrue(self.b.streamed)
+        self.assertEqual(self.session.armed["track"]["title"], "Numb")
+
+    async def test_playback_drops_the_mic_before_a_turn(self):
+        self.session.hold_floor = True
+        self.session.epoch = 4
+        await self.session.frame(b"\x00\x01" * 320)
+        self.assertIsNone(self.session.task)
+        self.assertFalse(self.wire.of("begin"))
+        self.assertFalse(self.wire.of("state"))
+
+    async def test_halt_stops_thinking_and_drops_the_listen_buffer(self):
+        class Bucket:
+            def __init__(self):
+                self.reset_count = 0
+                self.items = [object()]
+
+            def reset(self):
+                self.reset_count += 1
+                self.items.clear()
+
+            def empty(self):
+                return not self.items
+
+            def pop(self):
+                self.items.pop()
+
+        self.b.blocked = asyncio.Event()
+        self.s.text = "小安，你是誰"
+        self.session.vad = Bucket()
+        self.session.latest_question = "上一題"
+        self.session.task = asyncio.create_task(self.session.turn(np.zeros(512, dtype=np.float32)))
+        await asyncio.wait_for(self.b.started.wait(), 1)
+        await self.session.control({"type": "halt"})
+        self.assertTrue(self.b.aborted)
+        self.assertEqual(self.session.vad.reset_count, 1)
+        self.assertTrue(self.session.vad.empty())
+        self.assertIsNone(self.session.task)
+        self.assertEqual(self.session.latest_question, "")
+        self.assertFalse(self.session.dropping)
+        self.assertEqual(self.session.state, "ready")
+        self.assertTrue(self.wire.of("clear"))
+
+    async def test_unstable_clears_the_queue_and_asks_to_wait(self):
+        self.session.latest_question = "排隊中的問題"
+        await self.session.control({"type": "unstable"})
+        self.assertEqual(self.session.latest_question, "")
+        self.assertFalse(self.session.dropping)
+        self.assertEqual(PROMPTS["zh"]["unstable"][0], "等一下，連線不穩，稍等我一下。")
+        self.assertTrue(any(item["text"].startswith("unstable") for item in self.wire.of("assistant")))
+        self.assertTrue(self.wire.of("end_audio"))
+
+    async def test_typed_question_is_answered(self):
+        self.b.streamed = False
+        await self.session.control({"type": "text", "text": "  小安，今天天氣如何？  "})
+        await self.session.task
+        self.assertEqual(self.wire.of("user")[-1]["text"], "小安，今天天氣如何？")
+        self.assertTrue(self.b.streamed)
+
+    async def test_city_weather_reports_temperature_and_rain(self):
+        async def weather(place, lang):
+            self.b.asked = place, lang
+            return {"place": place, "temperature": 18.2, "precipitation": 1.2, "code": 61}
+
+        self.b.weather = weather
+        self.b.streamed = False
+        await self.say("小安，台北現在天氣如何？")
+        self.assertEqual(self.b.asked[0], "台北")
+        spoken = self.wire.of("assistant")[-1]["text"]
+        self.assertIn("18", spoken)
+        self.assertIn("下雨", spoken)
+        self.assertIn("1.2", spoken)
+        self.assertFalse(self.b.streamed)
+        self.assertEqual(self.wire.of("sources")[-1]["items"][0]["url"], "https://open-meteo.com/")
 
 
 if __name__ == "__main__":

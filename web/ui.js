@@ -4,6 +4,7 @@ const byId = (id) => document.getElementById(id);
 const stage = document.querySelector(".stage");
 const login = byId("login"), code = byId("code"), voice = byId("voice");
 const mute = byId("mute"), end = byId("end"), notice = byId("notice");
+const halt = byId("halt"), unstable = byId("unstable"), ask = byId("ask"), askSend = byId("ask-send");
 const transcript = byId("transcript");
 const mode = byId("attention-mode"), tone = byId("style"), speed = byId("speed");
 const labels = {
@@ -14,6 +15,7 @@ const labels = {
   ready: ["等待你說話", "這一輪可以直接接著說，不用再叫我。"],
   listening: ["聆聽中", "你可以自然地說話，不用按住按鈕。"],
   thinking: ["思考中", "小安正在 Jetson 上組織回覆。"],
+  playing: ["播放中", "這段會播完。要中途停，按「說停止」後說「請停止」。"],
   searching: ["查資料中", "小安正在查找外部資訊。"],
   speaking: ["小安說話中", "你可以直接插話。"],
   muted: ["麥克風已靜音", "取消靜音後，說「小安」重新開始。"],
@@ -68,9 +70,10 @@ async function memoryKey() {
 }
 
 function language(c, data) {
-  c.language = ["en", "yue"].includes(data.language) ? data.language : "zh";
+  c.language = ["en", "yue", "nan"].includes(data.language) ? data.language : "zh";
   byId("cantonese").hidden = c.language !== "yue";
-  voice.disabled = c.language === "yue";
+  byId("taiwanese").hidden = c.language !== "nan";
+  voice.disabled = c.language === "yue" || c.language === "nan";
 }
 
 function seconds(ms) {
@@ -151,14 +154,43 @@ function connect(c) {
   ws.onmessage = (e) => {
     if (call === c && c.ws === ws) receive(c, e);
   };
-  ws.onclose = () => { if (call === c && c.ws === ws) retry(c); };
+  ws.onclose = () => {
+    if (call !== c || c.ws !== ws) return;
+    if (clipQueued(c)) {
+      c.ws = null;
+      c.resumeAfterClip = true;
+      return;
+    }
+    retry(c);
+  };
   c.connectionTimer = setTimeout(() => { if (call === c && c.ws === ws) retry(c); }, 10000);
+}
+
+function clipQueued(c) {
+  return !!(c?.audio && (c.sources.size || c.next > c.audio.currentTime + 0.2));
+}
+
+let downloadTimer = 0;
+
+function playbackBarVisible() {
+  const box = byId("download");
+  if (box.hidden) return false;
+  const label = byId("download-label").textContent || "";
+  return label.startsWith("正在播放") || label.startsWith("播放完成");
+}
+
+function hideDownload() {
+  clearTimeout(downloadTimer);
+  byId("download").hidden = true;
+  byId("download-bar").style.width = "0";
 }
 
 function heartbeat(c) {
   const now = performance.now();
-  if (now - c.lastPong > 7500) {
-    retry(c);
+  // A song or news clip fills the tunnel. Don't call that delay an outage.
+  if (now - c.lastPong > (clipQueued(c) ? 90000 : 20000)) {
+    if (clipQueued(c)) c.resumeAfterClip = true;
+    else retry(c);
     return;
   }
   c.pingId++;
@@ -215,22 +247,32 @@ function clearAudio(c) {
 
 function finishIfPlayed(c) {
   if (c.finished && !c.sources.size) {
+    if (playbackBarVisible()) hideDownload();
     c.finished = false;
     const turn = c.turn;
     const settle = Math.max(.05, Math.min(.25, c.audio.outputLatency || .05));
     c.ackTimer = setTimeout(() => {
-      if (call === c && c.online && c.turn === turn) send(c, {type: "played", turn});
+      if (call !== c || c.turn !== turn) return;
+      if (c.online) send(c, {type: "played", turn});
+      if (c.resumeAfterClip) {
+        c.resumeAfterClip = false;
+        retry(c);
+      }
     }, settle * 1000);
   }
 }
 
 function play(c, pcm) {
-  if (pcm.byteLength < 6 || (pcm.byteLength - 4) % 2 !== 0 || !c.rate || c.muted) return;
+  if (pcm.byteLength < 6 || (pcm.byteLength - 4) % 2 !== 0 || !c.rate) return;
+  if (c.muted && !c.holdPlay) return;
   const data = new DataView(pcm);
-  if (data.getUint32(0, true) !== c.turn) return;
+  const turn = data.getUint32(0, true);
+  if (c.holdPlay) {
+    if (c.mediaTurn != null && turn !== c.mediaTurn) return;
+  } else if (turn !== c.turn) return;
   if (c.cue) cancelCue(c);
   c.lastProgress = performance.now();
-  state("speaking");
+  state(c.holdPlay ? "playing" : "speaking");
   const buffer = c.audio.createBuffer(1, (pcm.byteLength - 4) / 2, c.rate);
   const out = buffer.getChannelData(0);
   for (let i = 0; i < out.length; i++) out[i] = data.getInt16(4 + 2 * i, true) / 32768;
@@ -240,6 +282,11 @@ function play(c, pcm) {
   source.onended = () => {
     source.disconnect();
     c.sources.delete(source);
+    if (c.holdPlay) {
+      if (c.finished) finishIfPlayed(c);
+      if (stage.dataset.state !== "playing") state("playing");
+      return;
+    }
     if (c.finished) finishIfPlayed(c);
     else if (!c.sources.size && !c.muted && stage.dataset.state === "speaking") {
       state(c.waitState);
@@ -263,6 +310,7 @@ function stop(c, error) {
   clearInterval(c.heartbeat);
   cancelCue(c);
   clearAudio(c);
+  hideDownload();
   if (c.ws && c.ws.readyState < WebSocket.CLOSING) c.ws.close();
   c.capture?.disconnect();
   c.stream?.getTracks().forEach((track) => track.stop());
@@ -272,7 +320,7 @@ function stop(c, error) {
   byId("applied").hidden = true;
   clearTimeout(c.appliedTimer);
   byId("start").disabled = false;
-  mute.disabled = end.disabled = true;
+  mute.disabled = end.disabled = halt.disabled = unstable.disabled = ask.disabled = askSend.disabled = true;
   mute.setAttribute("aria-pressed", "false");
   mute.textContent = "靜音";
   state("offline");
@@ -303,7 +351,8 @@ function receive(c, event) {
       if (!reconnect) transcript.replaceChildren();
       lastLine = null;
       login.hidden = true;
-      mute.disabled = false;
+      mute.disabled = halt.disabled = unstable.disabled = ask.disabled = askSend.disabled = false;
+      transcript.closest("details").open = true;
       cancelCue(c);
       prepareOffline();
       state("standby");
@@ -348,10 +397,12 @@ function receive(c, event) {
       renderPerf(c);
       break;
     case "state":
+      if (c.holdPlay) break;
       if (data.value === "thinking" || data.value === "searching") c.waitState = data.value;
       state(data.value);
       break;
     case "begin":
+      if (c.holdPlay) break;
       language(c, data);
       c.work = true;
       c.warned = false;
@@ -362,6 +413,7 @@ function receive(c, event) {
       c.waitState = "thinking";
       break;
     case "clear":
+      if (c.holdPlay) break;
       c.work = false;
       if (c.cue) cancelCue(c);
       clearAudio(c);
@@ -381,9 +433,50 @@ function receive(c, event) {
       paintLine(data.type, data.text, data.turn);
       break;
     case "sources":
+      if (c.holdPlay) break;
       c.waitState = "thinking";
       if (stage.dataset.state === "searching") state("thinking");
       showSources(data.items);
+      break;
+    case "download": {
+      const box = byId("download");
+      const bar = byId("download-bar");
+      if (data.phase === "hide") {
+        hideDownload();
+        break;
+      }
+      clearTimeout(downloadTimer);
+      const pct = Math.max(0, Math.min(100, Number(data.percent) || 0));
+      byId("download-label").textContent = data.label || "下載中";
+      bar.style.width = `${pct}%`;
+      const playback = (data.label || "").startsWith("播放完成") || (data.label || "").startsWith("正在播放");
+      if (data.phase === "done" && playback && !clipQueued(c)) {
+        hideDownload();
+      } else if (data.phase === "done" && !playback) {
+        bar.style.width = "100%";
+        downloadTimer = setTimeout(() => { if (call === c) hideDownload(); }, 1200);
+      } else {
+        box.hidden = false;
+      }
+      break;
+    }
+    case "floor":
+      c.holdPlay = !!data.hold;
+      if (c.holdPlay) {
+        c.hearStop = false;
+        c.mediaTurn = c.turn;
+        state("playing");
+        mute.textContent = "說停止";
+        mute.setAttribute("aria-pressed", "false");
+        message("播放中已暫停收音，不會送去思考。要中途停，按「說停止」後說「請停止」。");
+      } else {
+        c.hearStop = false;
+        mute.textContent = c.muted ? "取消靜音" : "靜音";
+        mute.setAttribute("aria-pressed", String(!!c.muted));
+        message("");
+        if (playbackBarVisible()) hideDownload();
+        send(c, {type: "mute", value: !!c.muted});
+      }
       break;
     case "notice":
       c.work = false;
@@ -400,7 +493,7 @@ login.addEventListener("submit", async (event) => {
     message("請用新版 Safari 或 Chrome 開啟 HTTPS 網址，才能使用麥克風。");
     return;
   }
-  const c = {muted: false, turn: 0, rate: 0, next: 0, finished: false, waitState: "thinking", sources: new Set(),
+  const c = {muted: false, holdPlay: false, hearStop: false, turn: 0, rate: 0, next: 0, finished: false, waitState: "thinking", sources: new Set(),
     secret: code.value.trim(), online: false, startedOnce: false, retries: 0, language: "zh", metrics: {}, dropped: 0};
   call = c;
   message("");
@@ -428,7 +521,8 @@ login.addEventListener("submit", async (event) => {
     c.mic.connect(c.capture).connect(c.audio.destination);
     stream.getAudioTracks()[0].onended = () => stop(c, "麥克風已中斷，請重新連線。");
     c.capture.port.onmessage = ({data}) => {
-      if (call !== c || c.muted || !c.rate || c.cue || c.ws?.readyState !== WebSocket.OPEN) return;
+      if (call !== c || !c.rate || c.cue || c.ws?.readyState !== WebSocket.OPEN) return;
+      if (c.holdPlay ? !c.hearStop : c.muted) return;
       if (c.ws.bufferedAmount > 8192) { c.dropped++; return; }
       c.ws.send(data.buffer);
       if (stage.dataset.state === "listening") {
@@ -450,9 +544,47 @@ for (const el of [voice, tone, mode, speed]) {
   el.addEventListener("change", () => { if (call?.online) send(call, {type: "settings", ...settings()}); });
 }
 speed.addEventListener("input", () => { byId("speed-value").value = `${Number(speed.value).toFixed(2)}×`; });
+function releaseFloor(c) {
+  c.holdPlay = false;
+  c.hearStop = false;
+  c.work = false;
+  clearAudio(c);
+  mute.textContent = c.muted ? "取消靜音" : "靜音";
+  mute.setAttribute("aria-pressed", String(!!c.muted));
+  if (playbackBarVisible()) hideDownload();
+}
+
+halt.addEventListener("click", () => {
+  const c = call;
+  if (!c?.startedOnce) return;
+  releaseFloor(c);
+  send(c, {type: "halt"});
+});
+unstable.addEventListener("click", () => {
+  const c = call;
+  if (!c?.startedOnce) return;
+  releaseFloor(c);
+  send(c, {type: "unstable"});
+});
+byId("composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const c = call;
+  const text = ask.value.trim();
+  if (!c?.online || !text) return;
+  ask.value = "";
+  send(c, {type: "text", text});
+});
 mute.addEventListener("click", () => {
   const c = call;
   if (!c?.startedOnce) return;
+  if (c.holdPlay) {
+    c.hearStop = !c.hearStop;
+    mute.setAttribute("aria-pressed", String(c.hearStop));
+    mute.textContent = c.hearStop ? "暫停收音" : "說停止";
+    message(c.hearStop ? "請說「請停止」或 please stop。" : "播放中已暫停收音，不會送去思考。");
+    send(c, {type: "mute", value: !c.hearStop});
+    return;
+  }
   c.muted = !c.muted;
   mute.setAttribute("aria-pressed", String(c.muted));
   mute.textContent = c.muted ? "取消靜音" : "靜音";

@@ -36,9 +36,14 @@ release=https://github.com/k2-fsa/sherpa-onnx/releases/download
 asr=sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17
 tts=kokoro-multi-lang-v1_1
 yue=vits-cantonese-hf-xiaomaiiwn
+nan=vits-mms-nan
 if [[ ! -s models/$yue/$yue.onnx || ! -s models/$yue/rule.fst ]]; then
     download "$release/tts-models/$yue.tar.bz2" "models/$yue.tar.bz2"
     tar -xjf "models/$yue.tar.bz2" -C models
+fi
+if [[ ! -s models/$nan/model.onnx || ! -s models/$nan/tokens.txt ]]; then
+    download "$release/tts-models/$nan.tar.bz2" "models/$nan.tar.bz2"
+    tar -xjf "models/$nan.tar.bz2" -C models
 fi
 llm=qwen2.5-1.5b-instruct-q4_k_m.gguf
 download "$release/asr-models/silero_vad.onnx" models/silero_vad.onnx

@@ -4,7 +4,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from music import MusicAgent
+import io
+import wave
+
+from music import MusicAgent, choose_entry, pcm_from_wav, progress_percent
 
 
 class MusicAgentTests(unittest.TestCase):
@@ -15,6 +18,9 @@ class MusicAgentTests(unittest.TestCase):
         self.assertEqual(agent.interpret("play some music"), {"skill": "saved"})
         self.assertEqual(agent.interpret("播放七里香"), {"skill": "title", "query": "七里香"})
         self.assertEqual(agent.interpret("播 Supernova"), {"skill": "title", "query": "Supernova"})
+        self.assertEqual(agent.interpret("我想聽聖誕歌"), {"skill": "title", "query": "christmas songs official audio"})
+        self.assertEqual(agent.interpret("播kpop"), {"skill": "title", "query": "kpop official audio"})
+        self.assertEqual(agent.interpret("放一首 Christmas"), {"skill": "title", "query": "christmas songs official audio"})
         self.assertEqual(agent.interpret("播新聞"), {"skill": "news"})
         self.assertEqual(agent.interpret("播放 CNN 新聞"), {"skill": "news"})
         self.assertIsNone(agent.interpret("放輕鬆"))
@@ -38,6 +44,22 @@ class MusicAgentTests(unittest.TestCase):
                     self.assertEqual(agent.find_title("New Song")["title"], "New Song")
                     store.assert_called_once()
                     self.assertEqual(agent.find_popular()["id"], "abc123")
+
+    def test_progress_and_playable_audio(self):
+        self.assertEqual(progress_percent("[download]  42.5% of 3.00MiB"), 42.5)
+        self.assertIsNone(progress_percent("Destination: song.m4a"))
+        self.assertIsNone(choose_entry([{"id": "live", "title": "CNN Live News", "duration": None}]))
+        self.assertEqual(choose_entry([
+            {"id": "short", "title": "Pop", "duration": 20},
+            {"id": "ok", "title": "Official Audio Track", "duration": 200},
+        ])["id"], "ok")
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as src:
+            src.setnchannels(1)
+            src.setsampwidth(2)
+            src.setframerate(24000)
+            src.writeframes(b"\x01\x02" * 8)
+        self.assertEqual(pcm_from_wav(buffer.getvalue()), b"\x01\x02" * 8)
 
 
 if __name__ == "__main__":

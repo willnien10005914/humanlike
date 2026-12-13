@@ -1,0 +1,30 @@
+import unittest
+
+from engines import choose_location, geocode_query, weather_place, weather_report
+
+
+class WeatherTests(unittest.TestCase):
+    def test_place_comes_from_the_question(self):
+        self.assertEqual(weather_place("幫我查台北的天氣"), "台北")
+        self.assertEqual(weather_place("高雄現在會不會下雨"), "高雄")
+        self.assertEqual(weather_place("上海氣溫多少"), "上海")
+        self.assertEqual(weather_place("weather in Taipei"), "Taipei")
+        self.assertEqual(weather_place("今天天氣如何"), "")
+        self.assertEqual(weather_place("那我們聊聊天氣吧"), "")
+
+    def test_local_names_geocode_to_the_right_city(self):
+        self.assertEqual(geocode_query("高雄"), "Kaohsiung")
+        self.assertEqual(geocode_query("東京"), "東京")
+        chosen = choose_location("高雄", [
+            {"name": "高雄", "country": "中国", "population": 10, "latitude": 31.3, "longitude": 105.3},
+            {"name": "高雄市", "country": "台湾", "population": 2700000, "latitude": 22.6, "longitude": 120.3},
+        ])
+        self.assertEqual(chosen["name"], "高雄市")
+
+    def test_report_states_temperature_and_rain(self):
+        wet = weather_report({"place": "台北", "temperature": 18.2, "precipitation": 1.2, "code": 61}, "zh")
+        self.assertEqual(wet, "台北現在 18 度，下雨，降雨量 1.2 毫米。")
+        dry = weather_report({"place": "東京", "temperature": 12.4, "precipitation": 0, "code": 2}, "zh")
+        self.assertEqual(dry, "東京現在 12 度，多雲，沒有下雨。")
+        spoken = weather_report({"place": "台北", "temperature": 18.2, "precipitation": 1.2, "code": 61}, "nan")
+        self.assertEqual(spoken, "台北這馬十八度，落雨，降雨量一點二毫米。")

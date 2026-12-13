@@ -58,7 +58,7 @@ async def socket(request):
     state = request.app[RUNTIME]
     if state["connecting"] >= 6:
         raise web.HTTPServiceUnavailable()
-    ws = web.WebSocketResponse(heartbeat=20, receive_timeout=15, max_msg_size=4096, compress=False)
+    ws = web.WebSocketResponse(heartbeat=20, receive_timeout=90, max_msg_size=4096, compress=False)
     state["connecting"] += 1
     try:
         await ws.prepare(request)

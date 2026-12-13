@@ -8,6 +8,11 @@ from engines import RUNTIME_DIR, Speech, VOICES
 
 PACK = RUNTIME_DIR / "offline-pack.json"
 LINES = {
+    "nan": {
+        "lost": ("等我一下，這馬斷線。連回來就閣繼續講。",),
+        "waiting": ("網路這馬無穩，小等一下。", "唉，我頭先講到佗位？"),
+        "back": ("我轉來矣，麻煩閣講一遍。",),
+    },
     "yue": {
         "lost": ("等等，斷咗線，我連返就繼續傾。",),
         "waiting": ("我個網絡去咗飲茶，等多陣呀。", "哎呀，我頭先講到邊呢？"),

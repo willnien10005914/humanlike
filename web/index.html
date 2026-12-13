@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#11141c">
   <title>小安 · 即時語音</title>
-  <link rel="stylesheet" href="/style.css">
-  <script type="module" src="/ui.js"></script>
+  <link rel="stylesheet" href="/style.css?v=6">
+  <script type="module" src="/ui.js?v=8"></script>
 </head>
 <body>
   <header>
@@ -20,6 +20,10 @@
       <div class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
       <h1 id="status" aria-live="polite" aria-atomic="true">準備通話</h1>
       <p class="hint" id="hint">進入通話後，說「小安」就能開始聊天。</p>
+      <div id="download" hidden>
+        <p class="hint" id="download-label">下載中</p>
+        <div class="download-track" aria-hidden="true"><span id="download-bar"></span></div>
+      </div>
     </section>
     <p id="notice" role="alert" hidden></p>
     <form id="login">
@@ -46,6 +50,10 @@
       <button id="mute" type="button" aria-pressed="false" disabled>靜音</button>
       <button id="end" type="button" class="hangup" disabled>結束通話</button>
     </div>
+    <div class="actions">
+      <button id="halt" type="button" disabled>停止回話</button>
+      <button id="unstable" type="button" disabled>連線不穩</button>
+    </div>
     <div class="settings">
       <label>語意情緒
         <select id="style">
@@ -66,9 +74,14 @@
     </div>
     <p class="hint" id="applied" role="status" hidden></p>
     <p class="hint" id="cantonese" hidden>廣東話 · 本機粵語單一聲線。說「換成國語」可切回。</p>
+    <p class="hint" id="taiwanese" hidden>台語 · 本機閩南語單一聲線。說「換成國語」、「用英文」或「用廣東話」可切回。</p>
     <details class="transcript">
       <summary>對話文字</summary>
       <div id="transcript" role="log"><p class="placeholder">小安只會顯示它打算回覆的對話。</p></div>
+      <form id="composer">
+        <input id="ask" type="text" maxlength="400" placeholder="打字問小安" autocomplete="off" disabled>
+        <button id="ask-send" type="submit" class="primary" disabled>送出</button>
+      </form>
     </details>
     <details class="transcript performance">
       <summary>反應時間分析</summary>
@@ -89,6 +102,6 @@
       <p class="hint">網路是往返估計；錄音區段包含說話時間。推論可能重疊，不應直接加總。</p>
     </details>
   </main>
-  <footer>可說「用廣東話回答」、「用英文回答」或「先休息一下」。叫「小安」繼續。</footer>
+  <footer>可說「用台語回答」、「用廣東話回答」、「用英文回答」或「先休息一下」。叫「小安」繼續。</footer>
 </body>
 </html>

@@ -134,43 +134,51 @@ class Memory:
         return [{"user": q[:80], "reply": a[:100]} for q, a in rows]
 
     def quick(self, text, lang):
-        def line(zh, yue, en):
-            return {"zh": zh, "yue": yue, "en": en}[lang]
+        def line(zh, yue, en, nan):
+            return {"zh": zh, "yue": yue, "en": en, "nan": nan}[lang]
 
         if FORGET.fullmatch(text.strip(" 。！!.")):
             with self.db:
                 self.db.execute("DELETE FROM prefs")
                 self.db.execute("DELETE FROM turns")
-            return line("已清除你的對話和名字。", "清咗你嘅對話同名喇。", "I've cleared your name and conversation history.")
+            return line("已清除你的對話和名字。", "清咗你嘅對話同名喇。", "I've cleared your name and conversation history.",
+                        "你的對話佮名我清掉矣。")
         if ASK_FRIEND.search(text):
             names = self.friends()
             if not names:
-                return line("我還沒記下你朋友的名字。", "我仲未記低你朋友個名。", "I don't have your friend's name yet.")
+                return line("我還沒記下你朋友的名字。", "我仲未記低你朋友個名。", "I don't have your friend's name yet.",
+                            "我猶未記你朋友的名。")
             joined = "、".join(names)
-            return line(f"你的朋友是{joined}。", f"你朋友係{joined}。", f"Your friend is {joined}.")
+            return line(f"你的朋友是{joined}。", f"你朋友係{joined}。", f"Your friend is {joined}.",
+                        f"你的朋友是{joined}。")
         friend = friend_name(text)
         if friend:
             self.remember_friend(friend)
             rest = text[FRIEND.search(text).end():].strip(" ，,。.!！、")
             if not QUESTION.search(rest):
-                return line(f"好，你的朋友叫{friend}。", f"記住喇，你朋友叫{friend}。", f"Got it, your friend is {friend}.")
+                return line(f"好，你的朋友叫{friend}。", f"記住喇，你朋友叫{friend}。", f"Got it, your friend is {friend}.",
+                            f"好，你的朋友叫{friend}。")
         name = introduction(text)
         if name:
             self.set("name", name)
             rest = text[NAME.match(text).end():].strip(" ，,。.!！、")
             if not QUESTION.search(rest):
-                return line(f"好，我記住了，你叫{name}。", f"記住喇，你叫{name}。", f"Got it, I'll remember you as {name}.")
+                return line(f"好，我記住了，你叫{name}。", f"記住喇，你叫{name}。", f"Got it, I'll remember you as {name}.",
+                            f"好，我記矣，你叫{name}。")
         if WHO.search(text):
             name = self.get("name")
             if name:
-                return line(f"你是{name}啊。", f"你係{name}呀。", f"You're {name}.")
-            return line("我還沒記下你的名字。", "我仲未記低你個名。", "I don't have your name yet.")
+                return line(f"你是{name}啊。", f"你係{name}呀。", f"You're {name}.", f"你是{name}。")
+            return line("我還沒記下你的名字。", "我仲未記低你個名。", "I don't have your name yet.",
+                        "我猶未記你的名。")
         if RECAP.search(text):
             for question, _ in self.recent(10):
                 if not RECAP.search(question) and not WHO.search(question):
                     q = question[:65].rstrip("。？?!！.")
-                    return line(f"剛才你說的是，{q}。", f"頭先你講緊，{q}。", f"You were saying, {q}.")
-            return line("目前還沒有上一段對話。", "暫時未有之前嘅對話。", "I don't have an earlier conversation yet.")
+                    return line(f"剛才你說的是，{q}。", f"頭先你講緊，{q}。", f"You were saying, {q}.",
+                                f"頭先你講的是，{q}。")
+            return line("目前還沒有上一段對話。", "暫時未有之前嘅對話。", "I don't have an earlier conversation yet.",
+                        "這馬猶未有頭前的對話。")
         return ""
 
     def close(self):
