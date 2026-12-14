@@ -5,16 +5,22 @@ from engines import choose_location, geocode_query, weather_place, weather_repor
 
 class WeatherTests(unittest.TestCase):
     def test_place_comes_from_the_question(self):
+        from engines import weather_intent, weather_when
         self.assertEqual(weather_place("幫我查台北的天氣"), "台北")
         self.assertEqual(weather_place("高雄現在會不會下雨"), "高雄")
         self.assertEqual(weather_place("上海氣溫多少"), "上海")
+        self.assertEqual(weather_place("紐約現在幾度"), "紐約")
         self.assertEqual(weather_place("weather in Taipei"), "Taipei")
         self.assertEqual(weather_place("今天天氣如何"), "")
         self.assertEqual(weather_place("那我們聊聊天氣吧"), "")
+        self.assertEqual(weather_place("天氣新聞音樂笑話"), "")
+        self.assertTrue(weather_intent("新竹這週末適合出去玩嗎"))
+        self.assertEqual(weather_when("高雄明天會下雨嗎"), "tomorrow")
+        self.assertEqual(weather_when("這週末天氣"), "weekend")
 
     def test_local_names_geocode_to_the_right_city(self):
         self.assertEqual(geocode_query("高雄"), "Kaohsiung")
-        self.assertEqual(geocode_query("東京"), "東京")
+        self.assertEqual(geocode_query("東京"), "Tokyo")
         chosen = choose_location("高雄", [
             {"name": "高雄", "country": "中国", "population": 10, "latitude": 31.3, "longitude": 105.3},
             {"name": "高雄市", "country": "台湾", "population": 2700000, "latitude": 22.6, "longitude": 120.3},

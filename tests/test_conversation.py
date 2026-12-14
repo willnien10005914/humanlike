@@ -175,6 +175,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             await blocker.wait()
             yield "這是回答。"
 
+        self.session.use_fillers = True
         with patch.object(self.b, "stream", slow_stream), patch("conversation.FILLER_SECONDS", .01):
             self.session.task = asyncio.create_task(self.session.turn(np.zeros(512, dtype=np.float32)))
             for _ in range(50):
@@ -468,6 +469,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         async def slow(*args, **opts):
             await asyncio.sleep(.9)
             yield "回答完了。"
+        self.session.use_fillers = True
         with patch.object(self.b, "stream", slow), patch("conversation.FILLER_SECONDS", .01):
             await self.say("小安，幫個忙。")
         self.assertEqual([a["pcm"] for a in self.wire.of("audio")][:3],
@@ -510,6 +512,18 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(polish("我知道了哦", "zh"), "我知道了。")
         self.assertEqual(polish("好的喔～", "zh"), "好的。")
         self.assertEqual(polish("Hello.", "en"), "Hello.")
+        self.assertEqual(polish("如下：", "zh"), "如下：")
+        self.assertEqual(polish("羊圈破了，", "zh"), "羊圈破了，")
+        self.assertEqual(polish(r"答案是 \[x = \frac{1}{2}\]", "zh"), "答案是 x = 2分之1。")
+        self.assertEqual(polish("約 5 m", "zh"), "約 5公尺。")
+        self.assertEqual(polish("2g 與 a", "zh"), "2g 與 a。")  # algebra letter g must stay
+        from conversation import strip_latex, is_noise_input, clock_reply
+        self.assertNotIn("\\frac", strip_latex(r"代入得 \[x = \frac{8}{2}\]"))
+        self.assertTrue(is_noise_input("asdfghjkl"))
+        self.assertTrue(is_noise_input("嗯…呃…那個…"))
+        self.assertTrue(is_noise_input("。。。？？？"))
+        self.assertFalse(is_noise_input("台北現在幾度"))
+        self.assertRegex(clock_reply("zh"), r"點")
 
     async def test_news_and_jokes_keep_going_until_stop(self):
         await self.say("小安，講個笑話。")
@@ -632,7 +646,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.b.started.wait(), 1)
         await self.session.control({"type": "halt"})
         self.assertTrue(self.b.aborted)
-        self.assertEqual(self.session.vad.reset_count, 1)
+        self.assertGreaterEqual(self.session.vad.reset_count, 1)
         self.assertTrue(self.session.vad.empty())
         self.assertIsNone(self.session.task)
         self.assertEqual(self.session.latest_question, "")

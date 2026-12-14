@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import sys
+import urllib.parse
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -34,6 +35,11 @@ from knowledge import Knowledge, cached_weather_line
 
 LOG = logging.getLogger("knowledge_agent")
 ROOT = Path(__file__).resolve().parent
+# Wikimedia requires an identifying User-Agent; the aiohttp default gets 403/429 quickly.
+HTTP_HEADERS = {
+    "User-Agent": "HumanlikeKnowledgeBot/2.0 (offline RAG cache; local demo; +https://github.com/)",
+    "Accept": "application/json, application/xml, text/xml, */*",
+}
 
 # (display name, geocode query, preferred country substrings)
 WEATHER_CITIES = (
@@ -80,14 +86,15 @@ MUSIC_QUERIES = (
     "周杰倫 經典歌",
 )
 
+# (display name, zh.wikipedia title, en.wikipedia title)
 TRAVEL_TOPICS = (
-    ("台南", "Tainan"),
-    ("台北", "Taipei"),
-    ("高雄", "Kaohsiung"),
-    ("花蓮", "Hualien"),
-    ("墾丁", "Kenting"),
-    ("京都", "Kyoto"),
-    ("沖繩", "Okinawa"),
+    ("台南", "臺南市", "Tainan"),
+    ("台北", "臺北市", "Taipei"),
+    ("高雄", "高雄市", "Kaohsiung"),
+    ("花蓮", "花蓮縣", "Hualien County"),
+    ("墾丁", "墾丁國家公園", "Kenting National Park"),
+    ("京都", "京都市", "Kyoto"),
+    ("沖繩", "沖繩縣", "Okinawa Prefecture"),
 )
 
 SEED_JOKES = (
@@ -164,16 +171,56 @@ def time_module():
     return time
 
 
-async def fetch_bytes(http, url, timeout=8):
-    async with http.get(url, timeout=aiohttp.ClientTimeout(total=timeout), allow_redirects=True) as response:
-        response.raise_for_status()
-        return await response.read()
+async def fetch_bytes(http, url, timeout=8, retries=2):
+    last_exc = None
+    for attempt in range(retries + 1):
+        try:
+            async with http.get(url, timeout=aiohttp.ClientTimeout(total=timeout), allow_redirects=True) as response:
+                if response.status in {429, 503} and attempt < retries:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                    continue
+                response.raise_for_status()
+                return await response.read()
+        except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError) as exc:
+            last_exc = exc
+            if attempt >= retries:
+                raise
+            await asyncio.sleep(1.0 * (attempt + 1))
+    raise last_exc  # pragma: no cover
 
 
-async def fetch_json(http, url, params=None, timeout=8):
-    async with http.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout)) as response:
-        response.raise_for_status()
-        return await response.json()
+async def fetch_json(http, url, params=None, timeout=8, retries=2):
+    last_exc = None
+    for attempt in range(retries + 1):
+        try:
+            async with http.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout)) as response:
+                if response.status in {429, 503} and attempt < retries:
+                    retry_after = response.headers.get("Retry-After")
+                    delay = float(retry_after) if retry_after and retry_after.isdigit() else 1.5 * (attempt + 1)
+                    await asyncio.sleep(delay)
+                    continue
+                response.raise_for_status()
+                return await response.json()
+        except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError) as exc:
+            last_exc = exc
+            if attempt >= retries:
+                raise
+            await asyncio.sleep(1.0 * (attempt + 1))
+    raise last_exc  # pragma: no cover
+
+
+async def wiki_summary(http, host, title):
+    """Fetch a Wikipedia REST summary; skip disambiguation stubs."""
+    encoded = urllib.parse.quote(title.replace(" ", "_"), safe="")
+    data = await fetch_json(http, f"https://{host}/api/rest_v1/page/summary/{encoded}", timeout=10)
+    if not isinstance(data, dict):
+        return None
+    if data.get("type") == "disambiguation":
+        return None
+    extract = clean_html(data.get("extract") or "")
+    if not extract:
+        return None
+    return data
 
 
 async def refresh_weather(http, store: Knowledge, stamp: str):
@@ -348,30 +395,43 @@ async def refresh_jokes(http, store: Knowledge, stamp: str):
 
 async def refresh_travel(http, store: Knowledge, stamp: str):
     rows = []
-    for place, english in TRAVEL_TOPICS:
+    for place, zh_title, english in TRAVEL_TOPICS:
         body = TRAVEL_FALLBACK.get(place, f"{place}適合安排一日遊，先抓重點景點再留彈性。")
         source = "local"
-        try:
-            data = await fetch_json(
-                http,
-                f"https://zh.wikipedia.org/api/rest_v1/page/summary/{english}",
-                timeout=8,
-            )
+        data = None
+        last_err = None
+        for host, title in (
+            ("zh.wikipedia.org", zh_title),
+            ("zh.wikipedia.org", place),
+            ("en.wikipedia.org", english),
+        ):
+            try:
+                data = await wiki_summary(http, host, title)
+                if data:
+                    break
+            except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError, ValueError, TypeError) as exc:
+                last_err = exc
+                data = None
+            await asyncio.sleep(0.4)
+        if data:
             extract = clean_html(data.get("extract") or "")
-            if extract:
-                body = convert(extract, "zh-tw")[:420]
-                source = data.get("content_urls", {}).get("desktop", {}).get("page") or source
-                LOG.info("travel wiki %s", place)
-        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError) as exc:
-            LOG.warning("travel %s fallback: %s", place, type(exc).__name__)
+            body = convert(extract, "zh-tw")[:420]
+            source = data.get("content_urls", {}).get("desktop", {}).get("page") or source
+            LOG.info("travel wiki %s", place)
+        elif last_err is not None:
+            detail = getattr(last_err, "status", None) or type(last_err).__name__
+            LOG.warning("travel %s fallback: %s", place, detail)
+        else:
+            LOG.warning("travel %s fallback: empty summary", place)
         rows.append({
             "title": f"{place}旅遊",
             "body": body,
             "place": place,
             "lang": "zh",
             "source": source if isinstance(source, str) else "local",
-            "payload": {"english": english},
+            "payload": {"english": english, "zh_title": zh_title},
         })
+        await asyncio.sleep(0.6)
     store.replace_category("travel", rows, refreshed_at=stamp)
     return len(rows)
 
@@ -382,7 +442,7 @@ async def run(categories, db_path=None):
     timeout = aiohttp.ClientTimeout(total=20)
     counts = {}
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as http:
+        async with aiohttp.ClientSession(timeout=timeout, headers=HTTP_HEADERS) as http:
             if "weather" in categories:
                 counts["weather"] = await refresh_weather(http, store, stamp)
             if "news" in categories or "tech" in categories:

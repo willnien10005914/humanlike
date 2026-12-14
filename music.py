@@ -25,9 +25,11 @@ BREAKING = (
 GENERIC = re.compile(
     r"^(?:播放|點播|播|放|聽|來).{0,4}(?:音樂|歌曲|首歌)$|"
     r"^(?:隨機|隨便).{0,6}(?:音樂|歌曲|首歌)$|"
-    r"^play(?:some)?music$",
+    r"^(?:please)?play(?:some)?music$|"
+    r"^(?:播放|點播|播|放|聽|來).{0,6}(?:一首)?(?:輕鬆|輕快|放鬆|快樂|開心|安靜|舒緩)(?:的)?(?:音樂|歌曲|歌)$",
     re.I,
 )
+MOOD = re.compile(r"^(?:輕鬆|輕快|放鬆|快樂|開心|安靜|舒緩)(?:的)?(?:音樂|歌曲|歌)?$")
 NAMED = re.compile(
     r"^(?:播放|點播|播一首|放一首|聽一首|來一首|播首|放首|聽首|來首|play|播(?!音樂|歌)|放(?!鬆))\s*(.*)$",
     re.I,
@@ -122,8 +124,11 @@ class MusicAgent:
             return None
         query = re.sub(r"(?:這首|這首歌|給我聽|好嗎|一下)+$", "", match.group(1)).strip(" ，,。.!！？?、嗎呢")
         query = re.sub(r"(?:的)?(?:歌曲|音樂|歌)$", "", query).strip()
-        if query in {"輕鬆", "輕鬆點", "輕鬆一下"}:
+        # 「放輕鬆」means relax, not play music. Mood+music is handled by GENERIC above.
+        if re.fullmatch(r"放輕鬆(?:點|一下)?", stripped):
             return None
+        if MOOD.fullmatch(query) or query in {"輕鬆", "輕鬆點", "輕鬆一下", "放鬆", "快樂", "安靜"}:
+            return {"skill": "saved"}
         if len(query) < 2 or GENERIC_QUERY.fullmatch(re.sub(r"[\W_]+", "", query)):
             return {"skill": "saved"}
         return {"skill": "title", "query": query[:60]}

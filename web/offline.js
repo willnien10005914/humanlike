@@ -26,7 +26,7 @@ export function cancelCue(c) {
 export function cue(c, kind, prefs, ontext, onend = () => {}) {
   cancelCue(c);
   const choices = pack?.voices[prefs.voice]?.[prefs.language]?.[kind];
-  if (!choices?.length || c.audio.state === "closed") {
+  if (!choices?.length || !c.audio || c.audio.state === "closed") {
     onend();
     return;
   }

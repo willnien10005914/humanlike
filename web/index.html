@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#11141c">
   <title>小安 · 即時語音</title>
   <link rel="stylesheet" href="/style.css?v=6">
-  <script type="module" src="/ui.js?v=9"></script>
+  <script type="module" src="/ui.js?v=12"></script>
 </head>
 <body>
   <header>
@@ -49,6 +49,7 @@
     </div>
     <div class="actions">
       <button id="halt" type="button" disabled>停止回話</button>
+      <button id="fillers" type="button" aria-pressed="false" disabled title="關閉時只等模型回覆；開啟後會播短語助詞如 OK、我想一下">語助詞：關</button>
       <button id="unstable" type="button" disabled>連線不穩</button>
     </div>
     <div class="settings">
@@ -76,7 +77,7 @@
       <summary>對話文字</summary>
       <div id="transcript" role="log"><p class="placeholder">小安只會顯示它打算回覆的對話。</p></div>
       <form id="composer">
-        <input id="ask" type="text" maxlength="400" placeholder="打字問小安" autocomplete="off" disabled>
+        <input id="ask" type="text" maxlength="400" placeholder="打字問小安（無麥克風也可）" autocomplete="off" disabled>
         <button id="ask-send" type="submit" class="primary" disabled>送出</button>
       </form>
     </details>

@@ -4,9 +4,16 @@ const byId = (id) => document.getElementById(id);
 const stage = document.querySelector(".stage");
 const login = byId("login"), voice = byId("voice");
 const mute = byId("mute"), end = byId("end"), notice = byId("notice");
-const halt = byId("halt"), unstable = byId("unstable"), ask = byId("ask"), askSend = byId("ask-send");
+const halt = byId("halt"), fillers = byId("fillers"), unstable = byId("unstable");
+const ask = byId("ask"), askSend = byId("ask-send");
 const transcript = byId("transcript");
 const mode = byId("attention-mode"), tone = byId("style"), speed = byId("speed");
+try {
+  if (localStorage.getItem("humanlike-fillers") === "1") {
+    fillers.setAttribute("aria-pressed", "true");
+    fillers.textContent = "語助詞：開";
+  }
+} catch { /* private mode */ }
 const labels = {
   offline: ["準備通話", "進入通話後，說「小安」就能開始聊天。"],
   connecting: ["連線中", "正在準備麥克風，並連到 Jetson。"],
@@ -50,7 +57,16 @@ function send(c, data) {
 }
 
 function settings() {
-  return {voice: voice.value, style: tone.value, speed: Number(speed.value), mode: mode.value};
+  return {
+    voice: voice.value, style: tone.value, speed: Number(speed.value), mode: mode.value,
+    fillers: fillers.getAttribute("aria-pressed") === "true",
+  };
+}
+
+function paintFillers(on) {
+  fillers.setAttribute("aria-pressed", String(!!on));
+  fillers.textContent = on ? "語助詞：開" : "語助詞：關";
+  try { localStorage.setItem("humanlike-fillers", on ? "1" : "0"); } catch { /* private mode */ }
 }
 
 async function memoryKey() {
@@ -102,7 +118,7 @@ function renderPerf(c) {
 }
 
 function voiceCue(c, kind, after) {
-  if (c.attention === "paused" || c.muted) return;
+  if (c.attention === "paused" || c.muted || !c.audio || c.textOnly) return;
   cue(c, kind, {voice: voice.value, speed: Number(speed.value), language: c.language},
     message, after);
 }
@@ -148,7 +164,8 @@ function connect(c) {
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
     if (call === c && c.ws === ws) send(c, {
-      type: "start", memory: c.memory, ...settings(), language: c.language, muted: c.muted,
+      type: "start", memory: c.memory, ...settings(), language: c.language,
+      muted: c.hasMic ? !!c.muted : true,
     });
   };
   ws.onmessage = (e) => {
@@ -263,8 +280,9 @@ function finishIfPlayed(c) {
 }
 
 function play(c, pcm) {
-  if (pcm.byteLength < 6 || (pcm.byteLength - 4) % 2 !== 0 || !c.rate) return;
-  if (c.muted && !c.holdPlay) return;
+  if (pcm.byteLength < 6 || (pcm.byteLength - 4) % 2 !== 0 || !c.rate || !c.audio || c.textOnly) return;
+  // Mute only silences playback when a mic session is active; typing-only still hears replies.
+  if (c.hasMic && c.muted && !c.holdPlay) return;
   const data = new DataView(pcm);
   const turn = data.getUint32(0, true);
   if (c.holdPlay) {
@@ -320,7 +338,8 @@ function stop(c, error) {
   byId("applied").hidden = true;
   clearTimeout(c.appliedTimer);
   byId("start").disabled = false;
-  mute.disabled = end.disabled = halt.disabled = unstable.disabled = ask.disabled = askSend.disabled = true;
+  mute.disabled = end.disabled = halt.disabled = fillers.disabled = unstable.disabled =
+    ask.disabled = askSend.disabled = true;
   mute.setAttribute("aria-pressed", "false");
   mute.textContent = "靜音";
   state("offline");
@@ -330,6 +349,8 @@ function stop(c, error) {
 function receive(c, event) {
   if (call !== c) return;
   if (event.data instanceof ArrayBuffer) {
+    const turn = event.data.byteLength >= 4 ? new DataView(event.data).getUint32(0, true) : c.turn;
+    if (c.turn && turn !== c.turn) return;
     play(c, event.data);
     return;
   }
@@ -351,12 +372,22 @@ function receive(c, event) {
       if (!reconnect) transcript.replaceChildren();
       lastLine = null;
       login.hidden = true;
-      mute.disabled = halt.disabled = unstable.disabled = ask.disabled = askSend.disabled = false;
+      mute.disabled = halt.disabled = fillers.disabled = unstable.disabled =
+        ask.disabled = askSend.disabled = false;
+      if (!c.hasMic) {
+        mute.disabled = true;
+        mute.textContent = "無麥克風";
+      }
       transcript.closest("details").open = true;
       cancelCue(c);
       prepareOffline();
-      state("standby");
-      if (reconnect) {
+      state(c.hasMic ? "standby" : "ready");
+      if (!c.hasMic && !reconnect) {
+        message(c.hasSpeaker
+          ? "目前無麥克風，可用下方打字與小安對話（回覆仍會播音）。"
+          : "目前無麥克風／喇叭，可用下方打字與小安對話（回覆只顯示文字）。");
+        byId("hint").textContent = "打字模式：在下方輸入問題後按送出。";
+      } else if (reconnect) {
         message(c.language === "en" ? "Reconnected. Please say that again." : "已重新連線，剛才未送出的話請再說一次。");
         voiceCue(c, "back");
       }
@@ -377,8 +408,9 @@ function receive(c, event) {
     case "applied": {
       const styles = {polite: "禮貌", annoyed: "有點不悅", happy: "開心", sad: "悲傷"};
       const modes = {wake: "喚醒後對話", semantic: "免喚醒・語意判斷", direct: "直接對話"};
+      if (typeof data.fillers === "boolean") paintFillers(data.fillers);
       const el = byId("applied");
-      el.textContent = `已套用：${styles[data.style] || ""}、${Number(data.speed).toFixed(2)}×、${modes[data.mode] || ""}。從下一句回覆開始生效，不需要重連。`;
+      el.textContent = `已套用：${styles[data.style] || ""}、${Number(data.speed).toFixed(2)}×、${modes[data.mode] || ""}、語助詞${data.fillers ? "開" : "關"}。從下一句回覆開始生效，不需要重連。`;
       el.hidden = false;
       clearTimeout(c.appliedTimer);
       c.appliedTimer = setTimeout(() => { el.hidden = true; }, 6000);
@@ -421,7 +453,14 @@ function receive(c, event) {
       c.waitState = "thinking";
       break;
     case "end_audio":
-      if (c.turn === data.turn) { c.work = false; c.finished = true; finishIfPlayed(c); }
+      if (c.turn === data.turn) {
+        c.work = false;
+        c.finished = true;
+        // Don't leave the orb on「思考中」while the last audio drains or in text-only mode.
+        c.waitState = "ready";
+        if (!c.sources.size) state("ready");
+        finishIfPlayed(c);
+      }
       break;
     case "forgotten":
       transcript.replaceChildren();
@@ -429,6 +468,8 @@ function receive(c, event) {
       break;
     case "user":
     case "assistant":
+      // Drop late chunks from a halted / superseded turn.
+      if (c.turn && data.turn != null && data.turn !== c.turn) break;
       c.lastProgress = performance.now();
       paintLine(data.type, data.text, data.turn);
       break;
@@ -486,15 +527,72 @@ function receive(c, event) {
   }
 }
 
+async function attachMicrophone(c) {
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
+    return false;
+  }
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return false;
+  c.audio = new Ctx({latencyHint: "interactive"});
+  const unlock = c.audio.resume().then(() => true, () => false);
+  const stream = await navigator.mediaDevices.getUserMedia({video: false, audio: {
+    channelCount: {ideal: 1}, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+  }});
+  if (call !== c) {
+    stream.getTracks().forEach((track) => track.stop());
+    return false;
+  }
+  c.stream = stream;
+  if (!await unlock) throw new Error("AudioContext did not start");
+  await c.audio.audioWorklet.addModule("/audio.js");
+  if (call !== c) return false;
+  c.capture = new AudioWorkletNode(c.audio, "voice-capture");
+  c.mic = c.audio.createMediaStreamSource(stream);
+  c.mic.connect(c.capture).connect(c.audio.destination);
+  stream.getAudioTracks()[0].onended = () => {
+    if (call !== c) return;
+    c.hasMic = false;
+    c.muted = true;
+    message("麥克風已中斷，仍可用打字繼續。");
+    mute.disabled = true;
+    mute.textContent = "無麥克風";
+  };
+  c.capture.port.onmessage = ({data}) => {
+    if (call !== c || !c.rate || c.cue || c.ws?.readyState !== WebSocket.OPEN) return;
+    if (c.holdPlay ? !c.hearStop : c.muted) return;
+    if (c.ws.bufferedAmount > 8192) { c.dropped++; return; }
+    c.ws.send(data.buffer);
+    if (stage.dataset.state === "listening") {
+      stage.style.setProperty("--level", Math.min(1, data.level * 10).toFixed(2));
+    }
+  };
+  c.hasMic = true;
+  c.hasSpeaker = true;
+  return true;
+}
+
+async function attachSpeakerOnly(c) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return false;
+  try {
+    c.audio = new Ctx({latencyHint: "interactive"});
+    await c.audio.resume().catch(() => {});
+    c.hasSpeaker = c.audio.state === "running" || c.audio.state === "suspended";
+    return c.hasSpeaker;
+  } catch {
+    c.audio = null;
+    return false;
+  }
+}
+
 login.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (call) return;
-  if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
-    message("請用新版 Safari 或 Chrome 開啟 HTTPS 網址，才能使用麥克風。");
-    return;
-  }
-  const c = {muted: false, holdPlay: false, hearStop: false, turn: 0, rate: 0, next: 0, finished: false, waitState: "thinking", sources: new Set(),
-    online: false, startedOnce: false, retries: 0, language: "zh", metrics: {}, dropped: 0};
+  const c = {
+    muted: false, holdPlay: false, hearStop: false, turn: 0, rate: 0, next: 0, finished: false,
+    waitState: "thinking", sources: new Set(), online: false, startedOnce: false, retries: 0,
+    language: "zh", metrics: {}, dropped: 0, hasMic: false, hasSpeaker: false, textOnly: false,
+  };
   call = c;
   message("");
   renderPerf(c);
@@ -502,41 +600,41 @@ login.addEventListener("submit", async (event) => {
   byId("start").disabled = true;
   end.disabled = false;
   try {
-    c.audio = new AudioContext({latencyHint: "interactive"});
-    // Initiate audio unlock and mic permission from the same tap on mobile.
-    const unlock = c.audio.resume().then(() => true, () => false);
-    const stream = await navigator.mediaDevices.getUserMedia({video: false, audio: {
-      channelCount: {ideal: 1}, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
-    }});
-    if (call !== c) {
-      stream.getTracks().forEach((track) => track.stop());
-      return;
+    let micError = null;
+    try {
+      if (!await attachMicrophone(c)) micError = {name: "UnsupportedError"};
+    } catch (error) {
+      micError = error;
+      console.warn("Voice setup:", error.name, error.message);
+      c.stream?.getTracks().forEach((track) => track.stop());
+      c.capture?.disconnect();
+      c.mic?.disconnect();
+      c.stream = c.capture = c.mic = null;
+      if (c.audio?.state !== "closed") await c.audio.close().catch(() => {});
+      c.audio = null;
+      c.hasMic = false;
     }
-    c.stream = stream;
-    if (!await unlock) throw new Error("AudioContext did not start");
-    await c.audio.audioWorklet.addModule("/audio.js");
-    if (call !== c) return;
-    c.capture = new AudioWorkletNode(c.audio, "voice-capture");
-    c.mic = c.audio.createMediaStreamSource(stream);
-    c.mic.connect(c.capture).connect(c.audio.destination);
-    stream.getAudioTracks()[0].onended = () => stop(c, "麥克風已中斷，請重新連線。");
-    c.capture.port.onmessage = ({data}) => {
-      if (call !== c || !c.rate || c.cue || c.ws?.readyState !== WebSocket.OPEN) return;
-      if (c.holdPlay ? !c.hearStop : c.muted) return;
-      if (c.ws.bufferedAmount > 8192) { c.dropped++; return; }
-      c.ws.send(data.buffer);
-      if (stage.dataset.state === "listening") {
-        stage.style.setProperty("--level", Math.min(1, data.level * 10).toFixed(2));
+    if (!c.hasMic) {
+      // Tell the server not to expect mic frames; keep local muted=false so TTS can still play.
+      c.muted = false;
+      if (!c.audio) await attachSpeakerOnly(c);
+      c.textOnly = !c.hasSpeaker;
+      if (micError?.name === "NotAllowedError") {
+        message("未允許麥克風，改用打字模式。若要語音請重新整理並允許權限。");
+      } else if (micError?.name === "NotFoundError") {
+        message("找不到麥克風，改用打字模式。");
+      } else if (!window.isSecureContext) {
+        message(`目前不是 HTTPS，改用打字模式。語音請開 https://${location.hostname}:8443`);
+      } else {
+        message("無法開啟麥克風，改用打字模式。");
       }
-    };
+    }
     c.memory = await memoryKey();
     await prepareOffline();
     if (call === c) connect(c);
   } catch (error) {
-    console.warn("Voice setup:", error.name, error.message);
-    stop(c, error.name === "NotAllowedError" ? "請允許這個網站使用麥克風。" :
-      error.name === "NotFoundError" ? "找不到可使用的麥克風。" :
-      "無法啟用語音通話，請檢查麥克風與瀏覽器。");
+    console.warn("Start failed:", error);
+    stop(c, "無法開始通話，請稍後再試。");
   }
 });
 
@@ -558,7 +656,15 @@ halt.addEventListener("click", () => {
   const c = call;
   if (!c?.startedOnce) return;
   releaseFloor(c);
+  // Advance local turn so late websocket chunks from the old reply are ignored.
+  c.turn = (c.turn || 0) + 1;
+  c.finished = false;
+  state("ready");
   send(c, {type: "halt"});
+});
+fillers.addEventListener("click", () => {
+  paintFillers(fillers.getAttribute("aria-pressed") !== "true");
+  if (call?.online) send(call, {type: "settings", ...settings()});
 });
 unstable.addEventListener("click", () => {
   const c = call;

@@ -13,7 +13,7 @@ from zhconv import convert
 from attention import IGNORED_EVENTS, MIN_ENROLL_SECONDS, NOISY_EVENTS, Profile, decide, MIXED, LOW
 from engines import (
     INPUT_RATE, NEWS, RUNTIME_DIR, STYLES, VAD_SILENCE, Offline, new_vad, news_topic,
-    weather_place, weather_report,
+    weather_intent, weather_place, weather_report, weather_when,
 )
 from knowledge import Knowledge
 from memory import ASK_FRIEND, ASKS_NAME, FORGET, Memory, RECAP, WHO, acknowledgment, friend_name, introduction
@@ -22,6 +22,9 @@ from music import CommandAgent
 LOG = logging.getLogger(__name__)
 WINDOW_SECONDS = 25
 FILLER_SECONDS = float(os.environ.get("FILLER_SECONDS", ".5"))
+# After「插話讓步」短句，忽略麥克風一小段，避免把喇叭回授再當成下一句問題。
+YIELD_COOLDOWN = float(os.environ.get("YIELD_COOLDOWN", "2.5"))
+YIELD_ECHO_GUARD = float(os.environ.get("YIELD_ECHO_GUARD", "0.7"))
 ANSWER_HOLD = 1.5
 SHORT = re.compile(r"^(?:然後呢|那呢|接著呢|所以呢|然後|呢)$")
 JOKE = re.compile(r"笑話|\bjokes?\b", re.I)
@@ -186,15 +189,151 @@ def wants_media_stop(text):
     return compact in {"請停止", "pleasestop"}
 
 
+def strip_latex(text):
+    """Turn LaTeX fragments into spoken Chinese / plain text for UI and TTS."""
+    if not text:
+        return text
+    text = re.sub(r"\$\$([^$]+)\$\$", r"\1", text)
+    text = re.sub(r"\$([^$]+)\$", r"\1", text)
+    text = re.sub(r"\\\[(.*?)\\\]", r"\1", text, flags=re.S)
+    text = re.sub(r"\\\((.*?)\\\)", r"\1", text, flags=re.S)
+
+    def spoken_frac(match):
+        num, den = match.group(1), match.group(2)
+        num = re.sub(r"\^2", "的平方", num)
+        den = re.sub(r"\^2", "的平方", den)
+        return f"{den}分之{num}"
+
+    text = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", spoken_frac, text)
+    text = re.sub(r"\\sqrt\s*\{([^{}]+)\}", r"根號\1", text)
+    text = re.sub(r"\\(?:left|right|cdot|times|div|pm|mp|leq|geq|neq|approx|cdotp)\b\s*", "", text)
+    text = re.sub(r"\\[a-zA-Z]+\s*", "", text)
+    text = text.replace("{", "").replace("}", "").replace("\\", "")
+    text = re.sub(r"\^2\b", "的平方", text)
+    text = re.sub(r"\^=?", "的", text)
+    text = re.sub(r"_\{?([0-9]+)\}?", r"下標\1", text)
+    text = text.replace("\ufffd", "")
+    return " ".join(text.split())
+
+
+def normalize_units(text):
+    """Convert clear numeric+unit pairs only; never rewrite algebra letters like g, a, b."""
+    if not text:
+        return text
+    # Prefer longer units first. Require a digit immediately before optional space.
+    text = re.sub(r"(?<=\d)\s*[Kk][Mm]\b", "公里", text)
+    text = re.sub(r"(?<=\d)\s*[Cc][Mm]\b", "公分", text)
+    text = re.sub(r"(?<=\d)\s*[Kk][Gg]\b", "公斤", text)
+    text = re.sub(r"(?<=\d)\s*[Mm](?![a-zA-Z/])", "公尺", text)
+    text = re.sub(r"(?<=\d)\s*米(?!尺)", "公尺", text)
+    text = text.replace("籐", "公尺").replace("藤", "公尺")
+    return text
+
+
+def is_noise_input(text):
+    """True for keyboard mash / filler / punctuation-only typed noise."""
+    raw = (text or "").strip()
+    if not raw:
+        return True
+    compact = COMPACT.sub("", raw)
+    if not compact:
+        return True
+    if re.fullmatch(r"[.。…?？!！,~～、，\s]+", raw):
+        return True
+    if re.fullmatch(r"(?:嗯+|呃+|那個+|嗯那個|呃那個)+", compact):
+        return True
+    if re.fullmatch(r"[a-zA-Z]{4,}", compact) and not re.search(
+        r"(?:weather|news|music|joke|hello|please|stop|time|clock|help)", compact, re.I
+    ):
+        lower = compact.lower()
+        if re.search(r"asdf|qwer|zxcv|hjkl|yuiop|fghj|asdfghjkl", lower):
+            return True
+        if len(set(lower)) <= max(3, len(lower) // 4):
+            return True
+        if re.fullmatch(r"(?:asdf+|qwer+|zxcv+|hjkl+|aaa+|bbb+|test)+", lower):
+            return True
+    return False
+
+
+def is_followup_only(text):
+    compact = COMPACT.sub("", text or "")
+    return bool(MORE.fullmatch(compact) or SHORT.fullmatch(compact))
+
+
+def clock_reply(lang="zh"):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo("Asia/Taipei"))
+    hour = now.hour
+    minute = now.minute
+    if lang == "en":
+        return now.strftime("It's %I:%M %p in Taipei.").replace(" 0", " ", 1)
+    period = "凌晨" if hour < 5 else "早上" if hour < 12 else "中午" if hour < 14 else "下午" if hour < 18 else "晚上"
+    h12 = hour if 1 <= hour <= 12 else (12 if hour in (0, 12) else hour - 12)
+    if minute == 0:
+        return f"現在是{period}{h12}點整。"
+    return f"現在是{period}{h12}點{minute}分。"
+
+
+NOISE_REPLY = {
+    "zh": "我沒聽清楚，可以再說一次嗎？",
+    "yue": "我聽唔清楚，可唔可以再講一次？",
+    "nan": "我聽無清楚，會當閣講一遍無？",
+    "en": "I didn't catch that. Could you say it again?",
+}
+CAPABILITIES = {
+    "zh": "我可以幫你查天氣、聽新聞、播音樂、講笑話，也可以陪你聊天或回答問題。",
+    "yue": "我可以幫你查天氣、聽新聞、播音樂、講笑話，亦可以陪你傾偈同答問題。",
+    "nan": "我會當共你查天氣、聽新聞、播音樂、講笑話，嘛會當陪你開講佮回答問題。",
+    "en": "I can check the weather, play news or music, tell a joke, and chat with you.",
+}
+NOT_PLAYING = {
+    "zh": "目前沒有在播音樂喔。",
+    "yue": "而家冇播緊音樂喔。",
+    "nan": "這馬無咧播音樂喔。",
+    "en": "Nothing is playing right now.",
+}
+TW_HISTORY = re.compile(
+    r"台灣(?:的)?歷史|臺灣(?:的)?歷史|介紹台灣|介紹臺灣|台灣故事|臺灣故事|"
+    r"(?:taiwan(?:'s)? history)|history of taiwan",
+    re.I,
+)
+CLOCK_ASK = re.compile(
+    r"(?:現在|目前).{0,4}(?:幾點|什麼時候|時間)|幾點了|現在時間|"
+    r"what(?:'s| is) the time|what time is it|current time",
+    re.I,
+)
+CAPS_ASK = re.compile(
+    r"(?:你可以|你會|你能).{0,6}(?:做什麼|做些什麼|幹嘛|幹什麼)|有什麼功能|"
+    r"what can you (?:do|help)|your (?:skills|capabilities|functions)",
+    re.I,
+)
+MEDIA_STOP_ASK = re.compile(
+    r"(?:停止|停下|別再|不要).{0,6}(?:播放|播歌|音樂|歌曲)|停止播放|"
+    r"(?:stop|pause).{0,8}(?:music|playback|playing|song)",
+    re.I,
+)
+IDIOM_ASK = re.compile(r"(?:用|以)[「『\"']?([^」』\"'\s]{2,8})[」』\"']?(?:來)?造(?:一個)?句子")
+SIMPLIFY_ASK = re.compile(
+    r"(?:再)?(?:講|說).{0,4}(?:簡單|清楚)|簡單一點|再說一次|什麼意思|什麼意思|"
+    r"(?:say|explain).{0,12}(?:simpler|again|mean)",
+    re.I,
+)
+TAIPEI_101 = re.compile(r"台北\s*101|臺北\s*101|台北一零一|臺北一零一|taipei\s*101", re.I)
+
+
 def polish(line, lang):
-    """Mandarin replies should not trail off with 哦 or 喔."""
-    if lang != "zh" or not line:
+    """Clean a spoken chunk: no LaTeX, fix units, avoid trailing 哦/喔, don't double-punctuate."""
+    if not line:
         return line
-    cleaned = re.sub(r"[哦喔噢]+[～~\s。！!]*$", "", line).strip()
-    if not cleaned:
-        return "好的。"
-    if cleaned[-1] not in "。！!？?":
-        cleaned += "。"
+    cleaned = normalize_units(strip_latex(line)).strip()
+    if lang == "zh":
+        cleaned = re.sub(r"[哦喔噢]+[～~\s。！!]*$", "", cleaned).strip()
+        if not cleaned:
+            return "好的。"
+        # Chunk may already end with ，： etc. from split_phrase — do not append another 。
+        if cleaned[-1] not in "。！!？?…～~；;：:，、,":
+            cleaned += "。"
     return cleaned
 
 
@@ -268,6 +407,9 @@ class Conversation:
         self.dropping = False
         self.stop_check = None
         self.yielded = False
+        self.last_yield_at = 0.
+        self.echo_until = 0.
+        self.use_fillers = False
         self.offered = False
         self.more_until = 0.
         self.audio_until = 0.
@@ -300,6 +442,8 @@ class Conversation:
             self.speed = speed
         if data.get("mode") in MODES and data["mode"] != self.mode:
             self.mode = data["mode"]
+        if isinstance(data.get("fillers"), bool):
+            self.use_fillers = data["fillers"]
 
     def active(self):
         return time.monotonic() < self.active_until
@@ -367,6 +511,7 @@ class Conversation:
         await self.show_floor(False)
         self.output_pending = self.output_finished = False
         self.pending_history = []
+        self._drain_vad()
         if self.task and not self.task.done():
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -382,7 +527,8 @@ class Conversation:
             self.voice = data["value"]
         elif typ == "settings":
             self.configure(data)
-            await self.emit("applied", style=self.style, speed=self.speed, mode=self.mode, voice=self.voice)
+            await self.emit("applied", style=self.style, speed=self.speed, mode=self.mode,
+                            voice=self.voice, fillers=self.use_fillers)
             if self.state in ("ready", "standby"):
                 await self.idle()
                 await self.attention("paused" if self.sleeping else self.mode)
@@ -449,17 +595,25 @@ class Conversation:
         if detected and not self.in_speech:
             speaking = self.output_pending or (self.task and not self.task.done())
             # News, jokes, and a song keep playing until an explicit stop.
-            # Anything else stops, after a short line so the cut is not mistaken for silence.
+            # Anything else stops; only speak the short yield line once per cooldown window
+            # so speaker echo cannot chain「你好像有其他問題…」forever.
             if speaking and not self.hold_floor and not self.yielded:
                 if self.output_pending:
                     self.active_until = time.monotonic() + WINDOW_SECONDS
                 await self.interrupt()
                 self.yielded = True
-                await self.say(self.voice, self.language, "yield")
+                now = time.monotonic()
+                if now >= self.last_yield_at + YIELD_COOLDOWN:
+                    self.last_yield_at = now
+                    await self.say(self.voice, self.language, "yield")
+                self.echo_until = max(self.audio_until, time.monotonic()) + YIELD_ECHO_GUARD
+                self._drain_vad()
         self.in_speech = detected
         while not self.vad.empty():
             samples = self.vad.front.samples.copy()
             self.vad.pop()
+            if time.monotonic() < self.echo_until:
+                continue
             speaking = self.output_pending or (self.task and not self.task.done())
             if self.hold_floor:
                 if self.listen_stop and not (self.stop_check and not self.stop_check.done()):
@@ -469,7 +623,13 @@ class Conversation:
                 self.yielded = False
             elif speaking:
                 await self.interrupt()
-                await self.say(self.voice, self.language, "yield")
+                now = time.monotonic()
+                if now >= self.last_yield_at + YIELD_COOLDOWN:
+                    self.last_yield_at = now
+                    await self.say(self.voice, self.language, "yield")
+                self.echo_until = max(self.audio_until, time.monotonic()) + YIELD_ECHO_GUARD
+                self._drain_vad()
+                continue
             else:
                 self.yielded = False
                 self.epoch += 1
@@ -564,9 +724,14 @@ class Conversation:
         self.offered = False
 
     async def with_cues(self, work, voice, lang, style):
-        """Play a short acknowledgement only while real work is still pending."""
+        """Optionally play a short filler while real work is still pending.
+
+        Default is off (wait for the model only). Turn on「語助詞」in the UI for random cues.
+        """
         future = asyncio.ensure_future(work)
         try:
+            if not self.use_fillers:
+                return await future
             while not self.bridged:
                 opening = not self.first_audio
                 deadline = self.last_endpoint + FILLER_SECONDS if opening else self.audio_until + .75
@@ -705,10 +870,14 @@ class Conversation:
         self.hold_floor = True
         await self.show_floor(True)
         cached = self.knowledge.offline_answer("講個笑話", lang, kind="joke")
+        text = ""
         if cached and cached.get("quick"):
             # Drop the offline preface when the live mic path still works; keep only the joke body.
-            text = re.sub(r"^因為.*?版本。", "", cached["quick"]).strip() or self.next_joke(lang)
-        else:
+            text = re.sub(r"^因為.*?版本。", "", cached["quick"]).strip()
+            # Keep joke language aligned with the user (skip English dad-jokes in zh/yue/nan).
+            if lang != "en" and re.search(r"[A-Za-z]{8,}", text) and not re.search(r"[\u3400-\u9fff]", text):
+                text = ""
+        if not text:
             text = self.next_joke(lang)
         await self.emit("assistant", turn=self.epoch, text=text)
         raw = await asyncio.get_running_loop().run_in_executor(
@@ -742,7 +911,14 @@ class Conversation:
             self.vad.reset()
         await self.show_floor(True)
         name = re.split(r"\s*(?:\(|\[|\||–|—|\bofficial\b)", str(track.get("title") or ""), maxsplit=1, flags=re.I)[0]
-        name = (name.strip(" -–—") or "這首歌")[:32]
+        name = name.strip(" -–—") or "這首歌"
+        if re.search(r"[A-Za-z]", name) and not re.search(r"[\u3400-\u9fff]", name):
+            # Keep English titles on word boundaries for the spoken label.
+            if len(name) > 28:
+                cut = name[:28].rsplit(" ", 1)[0] or name[:28]
+                name = cut.rstrip(" ,.;:") + "…"
+        else:
+            name = name[:32]
         if label:
             await self.say(self.voice, lang, label)
         spoken = {"zh": f"播放{name}。", "yue": f"而家播{name}。", "nan": f"播{name}。", "en": f"Playing {name}."}[lang]
@@ -829,12 +1005,24 @@ class Conversation:
             await self.stop_research()
         if self.extra or self.digest:
             self.news_waiting = True
+        if is_noise_input(text):
+            quick = NOISE_REPLY[lang]
+            kind = None
+            await self.emit("assistant", turn=self.epoch, text=quick)
+            await self.play(
+                await asyncio.get_running_loop().run_in_executor(
+                    self.speech.tts_pool, self.speech.synth, quick, voice, speed, lang),
+                answer=True)
+            return
         compact = COMPACT.sub("", text)
         previous = self.latest_question
-        short = bool(MORE.fullmatch(compact) or SHORT.fullmatch(compact))
-        if not (short and previous):
+        short = is_followup_only(text)
+        # Only carry the previous question into memory/LLM for explicit follow-ups.
+        if short and previous:
+            focus = previous
+        else:
             self.latest_question = text
-        focus = previous if short and previous else text
+            focus = text
         follow = self.news_query and (
             (self.news_waiting and MORE.fullmatch(compact))
             or UPDATE.search(text) or (NEWS.search(text) and topic and news_topic(text).lower() == topic.lower()))
@@ -842,9 +1030,37 @@ class Conversation:
                 else "search" if SEARCH.search(text) else None)
         if quick:
             kind = None
-        elif weather_place(text):
-            kind = "weather"
+        place = weather_place(text)
+        when = weather_when(text)
+        if not place and previous and (weather_intent(previous) or weather_place(previous)):
+            # 「那東京呢？」keep weather intent and take the new city fragment.
+            frag = re.sub(r"^(?:那|那麼|换|換|那裡|那里)", "", text.strip())
+            frag = re.sub(r"[嗎呢啊呀？?]+$", "", frag).strip()
+            if frag and not re.search(r"新聞|音樂|笑話|播歌|播放", frag):
+                place = weather_place(f"{frag}天氣") or (frag if len(frag) <= 12 else "")
+        if weather_intent(text) or place:
+            if place and re.search(r"新聞|音樂|笑話", place):
+                place = ""
+            if place:
+                kind = "weather"
+            elif weather_intent(text) and not re.search(r"新聞|音樂|笑話", text):
+                ask = {"zh": "你想查哪個城市的天氣呢？", "yue": "你想查邊個城市嘅天氣呀？",
+                       "nan": "你想查佗一个城市的天氣？", "en": "Which city should I check?"}[lang]
+                await self.emit("assistant", turn=self.epoch, text=ask)
+                await self.play(
+                    await asyncio.get_running_loop().run_in_executor(
+                        self.speech.tts_pool, self.speech.synth, ask, voice, speed, lang),
+                    answer=True)
+                return
         compact_answer = COMPACT.sub("", text)
+        if MEDIA_STOP_ASK.search(text) and not self.hold_floor and not self.floor_hold:
+            line = NOT_PLAYING[lang]
+            await self.emit("assistant", turn=self.epoch, text=line)
+            await self.play(
+                await asyncio.get_running_loop().run_in_executor(
+                    self.speech.tts_pool, self.speech.synth, line, voice, speed, lang),
+                    answer=True)
+            return
         if self.armed and NO.fullmatch(compact_answer):
             self.armed = None
             await self.say(voice, self.command_lang(text, lang), "music_skip")
@@ -858,6 +1074,28 @@ class Conversation:
             await self.perform_music(text, plan, voice, lang)
             return
         await self.remind_download(voice)
+        if CLOCK_ASK.search(text):
+            quick = clock_reply(lang)
+            kind = None
+        if CAPS_ASK.search(text):
+            quick = CAPABILITIES[lang]
+            kind = None
+        if TAIPEI_101.search(text) and re.search(r"高|多高|幾層|height|tall", text, re.I):
+            quick = {"zh": "臺北101大約高508公尺。", "yue": "臺北101大約高508公尺。",
+                     "nan": "臺北101大約懸508公尺。", "en": "Taipei 101 is about 508 meters tall."}[lang]
+            kind = None
+        if TW_HISTORY.search(text) or (kind is None and re.search(r"很長的故事|講一個故事", text)):
+            cached = self.knowledge.offline_answer("台灣歷史", lang, kind="travel")
+            if cached and cached.get("quick"):
+                quick = cached["quick"]
+            else:
+                quick = {
+                    "zh": "台灣歷史很豐富：原住民族在此生活數千年，後來有荷西時期、明鄭、清治、日治，到二次大戰後的中華民國政府遷台，以及解嚴後的民主發展。若要某個朝代或時期，可以再說細一點。",
+                    "yue": "台灣歷史好豐富：有原住民族、荷西、明鄭、清治、日治，同戰後嘅發展同民主化。想聽邊段可以再講。",
+                    "nan": "台灣歷史真豐富：有原住民族、荷西、明鄭、清治、日治，佮戰後的發展佮民主化。想聽佗一段閣講。",
+                    "en": "Taiwan's history includes Indigenous peoples, Dutch and Spanish periods, Ming Zheng, Qing rule, Japanese rule, the postwar ROC government, and democratization after martial law. Ask if you want a specific era.",
+                }[lang]
+            kind = None
         if KNOWLEDGE_VERSION.search(text):
             quick = self.knowledge.version_line(lang)
             kind = None
@@ -870,6 +1108,12 @@ class Conversation:
                 quick = cached["quick"]
                 results = cached.get("results") or []
                 kind = None
+        if SIMPLIFY_ASK.search(text) and self.history:
+            last = next((m["content"] for m in reversed(self.history) if m.get("role") == "assistant"), "")
+            if last:
+                quick = last[:120] + ("…" if len(last) > 120 else "")
+                kind = None
+                results = None
         self.hold_floor = bool(kind == "news" or JOKE.search(text))
         if kind == "travel" and broad_trip(text):
             quick = TRIP[lang]
@@ -882,13 +1126,14 @@ class Conversation:
             self.news_waiting = False
             self.offered = True
         elif kind == "weather":
-            place = weather_place(text)
+            place = place or weather_place(text)
+            when = when or weather_when(text)
             await self.status("searching")
             if not self.first_audio:
                 await self.play(self.pick(voice, lang, "search").pcm)
             info = None
             try:
-                info = await self.with_cues(self.brain.weather(place, lang), voice, lang, style)
+                info = await self.with_cues(self.brain.weather(place, lang, when=when), voice, lang, style)
             except Offline as exc:
                 LOG.warning("Live lookup unavailable (%s)", exc)
                 cached = self.knowledge.offline_answer(text, lang, kind="weather", place=place)
@@ -900,7 +1145,7 @@ class Conversation:
                     return
             if info:
                 quick = weather_report(info, lang)
-                results = [{"title": f"{place}現在天氣", "url": "https://open-meteo.com/"}]
+                results = [{"title": f"{place}天氣", "url": "https://open-meteo.com/"}]
             elif not quick:
                 quick = {"zh": f"我沒查到{place}的天氣。", "yue": f"我搵唔到{place}嘅天氣。",
                          "nan": f"我揣無{place}的天氣。",
@@ -961,7 +1206,7 @@ class Conversation:
                 if self.answer_hold and not self.answered_held:
                     self.answered_held = True
                     delay = self.last_endpoint + self.answer_hold - time.monotonic()
-                    if delay > .35 and not self.bridged:
+                    if delay > .35 and not self.bridged and self.use_fillers:
                         self.bridged = True
                         await self.play(self.pick(voice, lang, "bridge").pcm)
                         delay = self.last_endpoint + self.answer_hold - time.monotonic()
@@ -987,7 +1232,8 @@ class Conversation:
                 recall = {"name": self.memory.get("name"), "turns": self.memory.recall(focus)}
                 await self.perf(retrieval=millis(start))
             first = True
-            prior = previous if previous and previous != text else ""
+            # Only inject the previous question for explicit follow-ups like「然後呢」.
+            prior = previous if short and previous and previous != text else ""
             async for token in self.brain.stream(
                 [user], lang, results, style=style, kind=kind,
                 today=time.strftime("%Y-%m-%d"), memory=recall, previous=prior,
@@ -996,18 +1242,24 @@ class Conversation:
                 if first:
                     first = False
                     await self.perf(llm=millis(start))
-                yield token
+                # Keep only well-formed Unicode; drop replacement chars from torn multibyte tokens.
+                yield token.replace("\ufffd", "")
             self.offline_preface = ""
 
         answer = ""
         fact = states_fact(text)
         dropped = False
+        idiom_match = IDIOM_ASK.search(text)
+        idiom_word = idiom_match.group(1) if idiom_match else None
         self.answer_hold = 0 if quick else (ANSWER_HOLD if kind == "news" else 0)
         async with asyncio.TaskGroup() as group:
             group.create_task(speak())
             pending = ""
             async for token in generate():
                 pending += token
+                # Do not split until we have a complete UTF-8 / CJK-safe buffer end.
+                if pending.endswith("\ufffd"):
+                    continue
                 while True:
                     line, pending = split_phrase(pending)
                     if not line:
@@ -1044,6 +1296,16 @@ class Conversation:
                 answer += pending
                 await self.emit("assistant", turn=self.epoch, text=convert(answer.strip(), "zh-tw"))
                 await queue.put(pending)
+            if idiom_word and answer.strip() and idiom_word not in answer:
+                fix = {
+                    "zh": f"用「{idiom_word}」造句：做事出了錯要趕緊{idiom_word}，才不會一錯再錯。",
+                    "yue": f"用「{idiom_word}」造句：做錯就要快啲{idiom_word}，唔好一錯再錯。",
+                    "nan": f"用「{idiom_word}」造句：若出錯著緊{idiom_word}，才袂一錯閣錯。",
+                    "en": f'Example with "{idiom_word}": when something goes wrong, {idiom_word} before it gets worse.',
+                }[lang]
+                answer = fix
+                await self.emit("assistant", turn=self.epoch, text=convert(answer, "zh-tw"))
+                await queue.put(polish(fix, lang))
             await queue.put(None)
             if research_query:
                 self.research = asyncio.create_task(self.deeper(research_query, lang, results))
@@ -1082,7 +1344,8 @@ class Conversation:
             if requested:
                 self.language = requested
             await self.emit("begin", turn=self.epoch, language=self.language)
-            await self.emit("user", turn=self.epoch, text=convert(text, "zh-tw"))
+            # Keep the user's typed characters as-is (do not force 台→臺 in the transcript).
+            await self.emit("user", turn=self.epoch, text=text)
             await self.status("thinking")
             if requested and switch_only(text):
                 await self.say(self.voice, self.language, "switch")

@@ -47,6 +47,7 @@ bash refresh-knowledge.sh
 # 等它印出 refreshed_at 與各類別筆數後再繼續
 
 # 2) 啟動本機 LLM（llama）與語音網頁
+# 重跑 deploy-services.sh 會先 stop／清掉舊的 llama、web、knowledge 行程，再只留一組
 bash deploy-services.sh
 curl -fsS http://127.0.0.1:8080/api/health
 

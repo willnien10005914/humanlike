@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import ssl
 import time
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from engines import Brain, FRAME, INPUT_RATE, RUNTIME_DIR, Speech
 from memory import Memory
 
 STATIC = Path(__file__).parent / "web"
+CERT_DIR = RUNTIME_DIR / "certs"
 CONFIG = web.AppKey("config", str)
 RUNTIME = web.AppKey("runtime", dict)
 
@@ -23,12 +25,24 @@ async def headers(request, handler):
     if not isinstance(response, web.WebSocketResponse):
         response.headers.update({
             "Cache-Control": "no-store",
-            "Content-Security-Policy": "default-src 'self'; connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            "Content-Security-Policy":
+                "default-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
             "Permissions-Policy": "microphone=(self), camera=()",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
         })
     return response
+
+
+def load_tls_context():
+    """Optional local HTTPS so LAN browsers (not just Pinggy) get a secure mic context."""
+    cert = CERT_DIR / "cert.pem"
+    key = CERT_DIR / "key.pem"
+    if not (cert.is_file() and key.is_file()):
+        return None
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(cert), str(key))
+    return ctx
 
 
 def decode(message):
@@ -145,7 +159,31 @@ def create_app(code=""):
     return app
 
 
+async def serve():
+    host = os.environ.get("HOST", "0.0.0.0")
+    http_port = int(os.environ.get("PORT", "8080"))
+    https_port = int(os.environ.get("HTTPS_PORT", "8443"))
+    app = create_app(os.environ.get("HUMANLIKE_CODE", ""))
+    runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, host, http_port).start()
+        logging.info("HTTP  http://%s:%s (Pinggy / local plain)", host, http_port)
+        tls = load_tls_context()
+        if tls is not None:
+            await web.TCPSite(runner, host, https_port, ssl_context=tls).start()
+            logging.info("HTTPS https://192.168.55.1:%s (LAN mic; accept self-signed once)", https_port)
+        else:
+            logging.warning("No .runtime/certs/*.pem — LAN mic needs HTTPS; run bash ensure-tls.sh")
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        await runner.cleanup()
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    web.run_app(create_app(os.environ.get("HUMANLIKE_CODE", "")), host="127.0.0.1",
-                port=int(os.environ.get("PORT", "8080")), access_log=None, handler_cancellation=True)
+    try:
+        asyncio.run(serve())
+    except KeyboardInterrupt:
+        pass
