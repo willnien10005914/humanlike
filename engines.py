@@ -437,6 +437,9 @@ CITY_ALIASES = {
     "台東": "Taitung", "臺東": "Taitung", "宜蘭": "Yilan", "屏東": "Pingtung",
     "南投": "Nantou", "彰化": "Changhua", "苗栗": "Miaoli", "雲林": "Yunlin",
     "澎湖": "Penghu", "金門": "Kinmen", "香港": "Hong Kong", "澳門": "Macau",
+    "紐約": "New York", "洛杉磯": "Los Angeles", "芝加哥": "Chicago",
+    "舊金山": "San Francisco", "西雅圖": "Seattle", "波士頓": "Boston",
+    "華盛頓": "Washington", "邁阿密": "Miami", "休士頓": "Houston",
 }
 _WEATHER_ASK = re.compile(r"天氣|氣溫|溫度|下雨|降雨|落雨|\b(?:weather|forecast|temperature|raining|rain)\b", re.I)
 _WEATHER_FILLER = re.compile(
@@ -480,9 +483,16 @@ def choose_location(place, results):
     if not results:
         return None
     if place in CITY_ALIASES:
+        prefer = ("台湾", "台灣", "臺灣", "Taiwan", "香港", "Hong Kong", "澳門", "Macao")
+        english = CITY_ALIASES[place]
+        if english in {
+            "New York", "Los Angeles", "Chicago", "San Francisco", "Seattle",
+            "Boston", "Washington", "Miami", "Houston",
+        }:
+            prefer = ("United States", "USA", "美国", "美國")
         for item in results:
             country = str(item.get("country") or "")
-            if any(name in country for name in ("台湾", "台灣", "臺灣", "Taiwan", "香港", "Hong Kong", "澳門", "Macao")):
+            if any(name in country for name in prefer):
                 return item
     return max(results, key=lambda item: item.get("population") or 0)
 
@@ -633,7 +643,8 @@ class Brain:
             and isinstance(x.get("title"), str) and isinstance(x.get("content", ""), str)
         ][:4]
 
-    async def stream(self, messages, lang, results, *, style="polite", kind=None, today="", memory=None, previous=""):
+    async def stream(self, messages, lang, results, *, style="polite", kind=None, today="", memory=None, previous="",
+                     offline_preface=""):
         language = {"zh": "natural spoken Traditional Chinese (Taiwan)", "en": "natural spoken English",
                     "yue": "香港口語廣東話。講粵語，用「喺、嘅、唔、咗、佢、係、我哋」，唔好講普通話",
                     "nan": "台灣口語台語，全部用台語漢字，勿用羅馬字。用「我、你、伊、阮、這馬、無、欲、會當、佇、咧、佮」，"
@@ -652,6 +663,11 @@ class Brain:
             "If evidence is incomplete, say so plainly. "
             "Answer only the latest user sentence. Never say you will remember something, and never restate a name, unless this sentence asks."
         )
+        if offline_preface:
+            system += (
+                f" You are offline. Begin the reply with exactly this sentence, then answer only from the supplied excerpts: "
+                f"「{offline_preface}」 Do not claim you just searched the live web."
+            )
         remembered = (memory or {}).get("name")
         if remembered:
             system += f" The user's name is {remembered}. Never ask for it. Do not say it unless the user asks who they are."

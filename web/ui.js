@@ -2,7 +2,7 @@ import {cancelCue, cue, prepareOffline, waitInterval} from "/offline.js";
 
 const byId = (id) => document.getElementById(id);
 const stage = document.querySelector(".stage");
-const login = byId("login"), code = byId("code"), voice = byId("voice");
+const login = byId("login"), voice = byId("voice");
 const mute = byId("mute"), end = byId("end"), notice = byId("notice");
 const halt = byId("halt"), unstable = byId("unstable"), ask = byId("ask"), askSend = byId("ask-send");
 const transcript = byId("transcript");
@@ -148,7 +148,7 @@ function connect(c) {
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
     if (call === c && c.ws === ws) send(c, {
-      type: "start", code: c.secret, memory: c.memory, ...settings(), language: c.language, muted: c.muted,
+      type: "start", memory: c.memory, ...settings(), language: c.language, muted: c.muted,
     });
   };
   ws.onmessage = (e) => {
@@ -494,7 +494,7 @@ login.addEventListener("submit", async (event) => {
     return;
   }
   const c = {muted: false, holdPlay: false, hearStop: false, turn: 0, rate: 0, next: 0, finished: false, waitState: "thinking", sources: new Set(),
-    secret: code.value.trim(), online: false, startedOnce: false, retries: 0, language: "zh", metrics: {}, dropped: 0};
+    online: false, startedOnce: false, retries: 0, language: "zh", metrics: {}, dropped: 0};
   call = c;
   message("");
   renderPerf(c);

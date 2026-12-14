@@ -14,6 +14,7 @@ from conversation import (
     wants_media_stop, wants_stop,
 )
 from engines import FILLERS, PROMPTS, VOICES, Clip, Offline, Recognized, Voice, news_topic
+from knowledge import Knowledge
 from memory import Memory, friend_name, introduction
 
 
@@ -84,12 +85,16 @@ class Brain:
             raise Offline("ClientConnectorError")
         return [{"url": f"https://example.test/{kind}", "title": text, "snippet": "背景資料" + kind}]
 
-    async def stream(self, messages, lang, results, *, style="polite", kind=None, today="", memory=None, previous=""):
+    async def stream(self, messages, lang, results, *, style="polite", kind=None, today="", memory=None, previous="",
+                     offline_preface=""):
         self.previous = previous
         self.recall = memory
         self.results = results
         self.style = style
+        self.offline_preface = offline_preface
         self.streamed = True
+        if offline_preface:
+            yield offline_preface
         yield "I can help with that! " if lang == "en" else "好啊，我可以幫你。"
         self.started.set()
         if self.blocked:
@@ -105,10 +110,16 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.s = Speech()
         self.wire = Wire()
         self.b = Brain()
-        self.session = Conversation(self.wire, self.s, self.b, "female", vad=object())
+        self._knowledge_dir = tempfile.TemporaryDirectory()
+        self.knowledge = Knowledge(Path(self._knowledge_dir.name) / "store.sqlite")
+        self.session = Conversation(
+            self.wire, self.s, self.b, "female", vad=object(), knowledge=self.knowledge,
+        )
 
     async def asyncTearDown(self):
         await self.session.close()
+        self.knowledge.close()
+        self._knowledge_dir.cleanup()
         self.s.asr_pool.shutdown(cancel_futures=True)
         self.s.tts_pool.shutdown(cancel_futures=True)
         self.s.speaker_pool.shutdown(cancel_futures=True)
@@ -217,6 +228,61 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.b.streamed)
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("offline"))
         self.assertTrue(self.wire.of("end_audio"))
+
+    async def test_news_offline_uses_knowledge_base_with_version(self):
+        self.knowledge.replace_category("news", [{
+            "title": "科技快訊",
+            "body": "台積電宣布先進製程進度更新。",
+            "source": "https://example.test/tech",
+        }], refreshed_at="2026-12-14T07:00:00")
+        self.b.offline = True
+        self.b.streamed = False
+
+        async def stream(messages, lang, results, *, style="polite", kind=None, today="", memory=None,
+                         previous="", offline_preface=""):
+            self.b.streamed = True
+            self.b.offline_preface = offline_preface
+            self.b.results = results
+            yield offline_preface
+            yield "根據快取，台積電有製程更新。"
+
+        with patch.object(self.b, "stream", stream):
+            await self.say("小安，今天有什麼新聞？")
+        text = self.wire.of("assistant")[-1]["text"]
+        self.assertIn("沒有網路", text)
+        self.assertIn("知識是到", text)
+        self.assertTrue(self.b.streamed)
+        self.assertTrue(self.b.offline_preface.startswith("因為現在沒有網路"))
+
+    async def test_knowledge_version_question(self):
+        self.knowledge.replace_category("news", [{
+            "title": "快訊",
+            "body": "測試。",
+        }], refreshed_at="2026-12-14T15:26:00")
+        await self.say("小安，你的知識庫版本是什麼？")
+        text = self.wire.of("assistant")[-1]["text"]
+        self.assertIn("15點26分", text)
+        self.assertIn("知識庫", text)
+
+    async def test_weather_offline_uses_cached_temperature(self):
+        self.knowledge.replace_category("weather", [{
+            "title": "台北天氣",
+            "body": "台北現在 22 度，多雲，沒有下雨。",
+            "place": "台北",
+            "source": "https://open-meteo.com/",
+            "payload": {"place": "台北", "temperature": 22, "precipitation": 0, "code": 2},
+        }], refreshed_at="2026-12-14T07:00:00")
+        self.b.offline = True
+
+        async def weather(place, lang):
+            raise Offline("ClientConnectorError")
+
+        self.b.weather = weather
+        await self.say("小安，台北現在天氣如何？")
+        text = self.wire.of("assistant")[-1]["text"]
+        self.assertIn("沒有網路", text)
+        self.assertIn("22", text)
+        self.assertIn("知識是到", text)
 
     async def test_same_voice_continues_conversation_and_other_voice_does_not(self):
         self.b.accepted = False

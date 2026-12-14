@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#11141c">
   <title>小安 · 即時語音</title>
   <link rel="stylesheet" href="/style.css?v=6">
-  <script type="module" src="/ui.js?v=8"></script>
+  <script type="module" src="/ui.js?v=9"></script>
 </head>
 <body>
   <header>
@@ -27,11 +27,8 @@
     </section>
     <p id="notice" role="alert" hidden></p>
     <form id="login">
-      <label for="code">連線碼</label>
       <div class="login-row">
-        <input id="code" type="password" maxlength="128" placeholder="輸入 Jetson 連線碼"
-               required autocomplete="off" autocapitalize="off" spellcheck="false">
-        <button id="start" type="submit" class="primary" disabled>開始通話</button>
+        <button id="start" type="submit" class="primary">開始通話</button>
       </div>
       <details class="hint">
         <summary>Jetson 記憶 · 預設限這個網址和瀏覽器</summary>

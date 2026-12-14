@@ -7,7 +7,7 @@ Jetson Orin Nano 8 GB 上的國語、粵語、台語、英語助手。手機用 
 ## 開始通話
 
 1. 手機用 Safari 或 Chrome 開啟 Pinggy 的 `https://` 網址。如果看到 Pinggy 的中繼頁，選擇繼續。
-2. 輸入 Jetson 連線碼，按一次「開始通話」並允許麥克風。之後不需再按住任何按鈕。
+2. 按一次「開始通話」並允許麥克風（已取消連線碼）。之後不需再按住任何按鈕。
 3. 說「小安，你是誰？」或「小安」，接下來約 25 秒內可以免喚醒接著聊。也可用「Hey Nova」喚醒。AI 說話時可以插話。旁聽時不會顯示未接受的音訊逐字稿。
 4. 「用廣東話回答」「用英文回答」，或問「你會說台語嗎」「用閩南語回答」，可切換對話語言；「換成國語」切回中文。粵語和台語各只有一種聲線，輸出重採樣至 24 kHz。國語和英語可選男聲、女聲。台語句子用漢字，再轉成白話字交給 Facebook MMS 閩南語模型（CC BY-NC 4.0，僅非商業用途）。
 5. 「注意力」可選喚醒後對話、免喚醒的語意判斷、或直接對話。沒回應時，旁聽提示會區分未喚醒、聽不清楚、或判斷為旁聊。「直接對話」會回應其他人聲，不做旁聊過濾。
@@ -36,15 +36,25 @@ Jetson Orin Nano 8 GB 上的國語、粵語、台語、英語助手。手機用 
 
 需求：Jetson Orin、64 位元 Ubuntu 24.04、可用的 NVIDIA Vulkan 驅動、Python 3.12、curl、SSH 和 systemd 使用者服務。`setup-jetson.sh` 會用 apt 補上 `python3-venv`、`ffmpeg`、`bzip2` 等套件（需要 sudo），再用 pip 安裝 `requirements.txt`（含 `yt-dlp`、`taibun`），並下載 SenseVoice、Kokoro、粵語 VITS、閩南語 MMS、Silero VAD、聲紋與 Qwen GGUF。首次下載模型、建立語助詞與斷線音檔快取需要一些時間。
 
+建議順序：先裝好套件與模型 → **先更新離線知識庫**（需要外網）→ 再啟動 LLM／語音服務。這樣一開機、即使之後斷網，小安也已有天氣、新聞、旅遊、科技與流行歌可答。
+
 ```bash
 cd ~/humanlike
 bash setup-jetson.sh
+
+# 1) 先抓知識庫（寫入 .runtime/knowledge/store.sqlite），再開 LLM
+bash refresh-knowledge.sh
+# 等它印出 refreshed_at 與各類別筆數後再繼續
+
+# 2) 啟動本機 LLM（llama）與語音網頁
 bash deploy-services.sh
 curl -fsS http://127.0.0.1:8080/api/health
+
+# 3) 需要手機遠端時再開 Pinggy
 bash pinggy.sh
 ```
 
-`.runtime/settings.env` 有 `HUMANLIKE_CODE`，是網頁連線碼，不是 Jetson 或 GitHub 密碼。免費 Pinggy 隧道約 60 分鐘後到期。`bash pinggy.sh` 會把新網址印在終端機。若改由使用者服務在背景開隧道，工作目錄必須是專案根目錄，網址在該服務的 journal，例如：
+免費 Pinggy 隧道約 60 分鐘後到期。`bash pinggy.sh` 會把新網址印在終端機。若改由使用者服務在背景開隧道，工作目錄必須是專案根目錄，網址在該服務的 journal，例如：
 
 ```bash
 systemd-run --user --unit=humanlike-pinggy --working-directory="$HOME/humanlike" bash pinggy.sh
@@ -67,6 +77,61 @@ systemctl --user restart humanlike-web
 說「小安，幫我搜尋 Jetson Orin Nano 的硬體規格」。SearXNG 在 Jetson 上向外部搜尋引擎送文字查詢，再由本機 Qwen 摘要。查詢時先播放快取的提示音，來源會出現在「對話文字」。沒配置搜尋、上游限流或查不到時，會把無結果狀態傳給本機模型。
 
 問「台北現在天氣」或「高雄會不會下雨」會向 Open-Meteo 查該城市目前氣溫、天況和有沒有下雨，再口頭匯報，不讓模型編數字。這項不需要 SearXNG。連不上或查無此城時會直接說明。
+
+## 離線知識庫（RAG）
+
+### 何時更新、存在哪裡
+
+獨立程式 `knowledge_agent.py` 會上網快取台灣與美國主要城市天氣、近期新聞、笑話、旅遊、科技與流行歌，寫入：
+
+```text
+~/humanlike/.runtime/knowledge/store.sqlite
+```
+
+有網路時，天氣／新聞／搜尋走即時 API；**沒網路**時改從此 SQLite 做 FTS5 RAG，並先說「因為現在沒有網路，我的知識是到○月○日○點○分的版本。」知識庫也空才播原本的離線短句。問「你的知識庫版本是什麼」「知識庫最近更新是什麼時候」會直接回最後更新時間與各類筆數。
+
+### 啟動 LLM 前先更新（建議）
+
+在 `deploy-services.sh`／`systemctl --user start humanlike-llama` **之前**跑一次，讓首次通話就有快取：
+
+```bash
+cd ~/humanlike
+bash refresh-knowledge.sh
+# 成功時會印 JSON：refreshed_at、path、counts（weather/news/tech/music…）
+
+# 確認檔案存在後再開服務
+ls -lh .runtime/knowledge/store.sqlite
+bash deploy-services.sh
+```
+
+只更新部份類別：
+
+```bash
+.venv/bin/python knowledge_agent.py weather news tech music
+.venv/bin/python knowledge_agent.py all
+```
+
+服務已在跑時也可手動刷新（不必重啟 LLM；語音服務讀的是同一個 sqlite）：
+
+```bash
+bash refresh-knowledge.sh
+# 或
+systemctl --user start humanlike-knowledge.service
+```
+
+`deploy-services.sh` 會安裝每小時執行一次的 `humanlike-knowledge.timer`，並在部署時嘗試暖一次知識庫。查看排程：
+
+```bash
+systemctl --user status humanlike-knowledge.timer
+journalctl --user -u humanlike-knowledge.service -n 50
+```
+
+標準對話驗證：
+
+```bash
+.venv/bin/python -m tests.verify_knowledge
+.venv/bin/python -m tests.verify_knowledge --live-agent
+```
 
 ## 新聞、聲紋與聽不清楚
 

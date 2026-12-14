@@ -15,6 +15,7 @@ from engines import (
     INPUT_RATE, NEWS, RUNTIME_DIR, STYLES, VAD_SILENCE, Offline, new_vad, news_topic,
     weather_place, weather_report,
 )
+from knowledge import Knowledge
 from memory import ASK_FRIEND, ASKS_NAME, FORGET, Memory, RECAP, WHO, acknowledgment, friend_name, introduction
 from music import CommandAgent
 
@@ -26,6 +27,17 @@ SHORT = re.compile(r"^(?:然後呢|那呢|接著呢|所以呢|然後|呢)$")
 JOKE = re.compile(r"笑話|\bjokes?\b", re.I)
 JOKE_ASK = re.compile(
     r"(?:講|說|來|聽).{0,6}笑話|(?:再|另|換).{0,4}(?:一個|一則|個)?笑話|(?:tell|say|give).{0,16}joke|^jokes?$",
+    re.I,
+)
+MUSIC_ASK = re.compile(
+    r"(?:流行歌|熱門歌|推薦歌|歌單|最近.*歌|有什麼歌)|(?:pop|hit) songs?|music chart",
+    re.I,
+)
+KNOWLEDGE_VERSION = re.compile(
+    r"(?:知識(?:庫)?|快取).{0,8}(?:版本|更新|日期|時間)|(?:最後|最近|上次).{0,6}(?:更新|刷新)|"
+    r"知識(?:到|是到|更新到)|what(?:'s| is) (?:your |the )?(?:knowledge|cache) version|"
+    r"(?:when|what).{0,16}(?:knowledge|cache).{0,16}(?:update|refresh|version)|"
+    r"knowledge (?:base )?(?:version|updated|date)",
     re.I,
 )
 JOKES = {
@@ -223,7 +235,7 @@ def split_phrase(buffer):
 
 
 class Conversation:
-    def __init__(self, socket, speech, brain, voice, *, vad=None, prefs=None, memory=None):
+    def __init__(self, socket, speech, brain, voice, *, vad=None, prefs=None, memory=None, knowledge=None):
         self.socket, self.speech, self.brain = socket, speech, brain
         self.voice, self.language = voice, "zh"
         self.style, self.speed, self.mode = "polite", 1.0, "wake"
@@ -231,7 +243,9 @@ class Conversation:
         self.state = ""
         self.muted = (prefs or {}).get("muted") is True
         self.memory = memory or Memory()
+        self.knowledge = knowledge if knowledge is not None else Knowledge()
         self.music = CommandAgent(RUNTIME_DIR / "music")
+        self.offline_preface = ""
         self.fetch = None
         self.pending_offer = None
         self.armed = None
@@ -690,7 +704,12 @@ class Conversation:
     async def speak_joke(self, voice, lang, speed):
         self.hold_floor = True
         await self.show_floor(True)
-        text = self.next_joke(lang)
+        cached = self.knowledge.offline_answer("講個笑話", lang, kind="joke")
+        if cached and cached.get("quick"):
+            # Drop the offline preface when the live mic path still works; keep only the joke body.
+            text = re.sub(r"^因為.*?版本。", "", cached["quick"]).strip() or self.next_joke(lang)
+        else:
+            text = self.next_joke(lang)
         await self.emit("assistant", turn=self.epoch, text=text)
         raw = await asyncio.get_running_loop().run_in_executor(
             self.speech.tts_pool, self.speech.synth, text, voice, speed, lang)
@@ -796,6 +815,7 @@ class Conversation:
         queue = asyncio.Queue(maxsize=3)
         results = None
         research_query = None
+        self.offline_preface = ""
         quick = self.memory.quick(text, lang)
         forget = bool(FORGET.fullmatch(text.strip(" 。！!.")))
         if forget:
@@ -838,9 +858,18 @@ class Conversation:
             await self.perform_music(text, plan, voice, lang)
             return
         await self.remind_download(voice)
+        if KNOWLEDGE_VERSION.search(text):
+            quick = self.knowledge.version_line(lang)
+            kind = None
         if JOKE_ASK.search(text):
             await self.speak_joke(voice, lang, speed)
             return
+        if MUSIC_ASK.search(text):
+            cached = self.knowledge.offline_answer(text, lang, kind="music")
+            if cached and cached.get("quick"):
+                quick = cached["quick"]
+                results = cached.get("results") or []
+                kind = None
         self.hold_floor = bool(kind == "news" or JOKE.search(text))
         if kind == "travel" and broad_trip(text):
             quick = TRIP[lang]
@@ -857,16 +886,22 @@ class Conversation:
             await self.status("searching")
             if not self.first_audio:
                 await self.play(self.pick(voice, lang, "search").pcm)
+            info = None
             try:
                 info = await self.with_cues(self.brain.weather(place, lang), voice, lang, style)
             except Offline as exc:
                 LOG.warning("Live lookup unavailable (%s)", exc)
-                await self.say(voice, lang, "offline")
-                return
+                cached = self.knowledge.offline_answer(text, lang, kind="weather", place=place)
+                if cached and cached.get("quick"):
+                    quick = cached["quick"]
+                    results = cached.get("results") or []
+                else:
+                    await self.say(voice, lang, "offline")
+                    return
             if info:
                 quick = weather_report(info, lang)
                 results = [{"title": f"{place}現在天氣", "url": "https://open-meteo.com/"}]
-            else:
+            elif not quick:
                 quick = {"zh": f"我沒查到{place}的天氣。", "yue": f"我搵唔到{place}嘅天氣。",
                          "nan": f"我揣無{place}的天氣。",
                          "en": f"I couldn't find the weather for {place}."}[lang]
@@ -886,15 +921,30 @@ class Conversation:
                 # Log only the exception type: HTTP errors can contain the spoken query.
                 LOG.warning("Live lookup unavailable (%s)", exc)
                 await self.perf(search=millis(lookup_started))
-                await self.say(voice, lang, "offline")
-                return
+                cached = self.knowledge.offline_answer(query, lang, kind=kind)
+                if cached:
+                    results = cached.get("results") or []
+                    if cached.get("quick"):
+                        quick = cached["quick"]
+                    else:
+                        self.offline_preface = cached.get("preface") or ""
+                        if cached.get("kind"):
+                            kind = cached["kind"]
+                else:
+                    await self.say(voice, lang, "offline")
+                    return
             await self.perf(search=millis(lookup_started))
-            if kind == "news" and results:
+            if kind == "news" and results and not self.offline_preface:
                 self.news_query = query
                 self.more_until = time.monotonic() + 600
                 research_query = query
         elif kind == "search":
             results = []
+        elif kind == "travel" and not quick:
+            cached = self.knowledge.offline_answer(text, lang, kind="travel")
+            # Travel turns do not call the live web; enrich the LLM with the cached itinerary.
+            if cached and cached.get("results"):
+                results = cached["results"]
         if results:
             await self.emit("sources", turn=self.epoch, items=[
                 {"title": item["title"], "url": item["url"]} for item in results])
@@ -938,12 +988,16 @@ class Conversation:
                 await self.perf(retrieval=millis(start))
             first = True
             prior = previous if previous and previous != text else ""
-            async for token in self.brain.stream([user], lang, results, style=style, kind=kind,
-                                                 today=time.strftime("%Y-%m-%d"), memory=recall, previous=prior):
+            async for token in self.brain.stream(
+                [user], lang, results, style=style, kind=kind,
+                today=time.strftime("%Y-%m-%d"), memory=recall, previous=prior,
+                offline_preface=self.offline_preface,
+            ):
                 if first:
                     first = False
                     await self.perf(llm=millis(start))
                 yield token
+            self.offline_preface = ""
 
         answer = ""
         fact = states_fact(text)

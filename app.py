@@ -1,5 +1,4 @@
 import asyncio
-import hmac
 import json
 import logging
 import os
@@ -67,12 +66,10 @@ async def socket(request):
         except TimeoutError:
             await ws.close(code=1008, message=b"Login timed out")
             return ws
-        token = login.get("code")
-        if login.get("type") != "start" or not isinstance(token, str) or not hmac.compare_digest(
-            token.encode("utf-8", errors="replace"), request.app[CONFIG].encode("utf-8")
-        ):
-            await ws.send_json({"type": "error", "text": "連線碼不正確。", "permanent": True})
-            await ws.close(code=1008, message=b"Invalid access code")
+        # Access code is disabled: any start message may open the single call slot.
+        if login.get("type") != "start":
+            await ws.send_json({"type": "error", "text": "請重新整理後再開始通話。", "permanent": True})
+            await ws.close(code=1008, message=b"Invalid start")
             return ws
     finally:
         state["connecting"] -= 1
@@ -131,11 +128,9 @@ async def setup(app):
         speech.close()
 
 
-def create_app(code):
-    if len(code) < 8:
-        raise ValueError("HUMANLIKE_CODE must have at least 8 characters")
+def create_app(code=""):
     app = web.Application(middlewares=[headers], client_max_size=16 * 1024)
-    app[CONFIG] = code
+    app[CONFIG] = code or ""
     app.cleanup_ctx.append(setup)
     app.router.add_get("/api/health", status)
     app.router.add_get("/offline-pack.json", offline_audio)
@@ -152,5 +147,5 @@ def create_app(code):
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    web.run_app(create_app(os.environ["HUMANLIKE_CODE"]), host="127.0.0.1",
+    web.run_app(create_app(os.environ.get("HUMANLIKE_CODE", "")), host="127.0.0.1",
                 port=int(os.environ.get("PORT", "8080")), access_log=None, handler_cancellation=True)
