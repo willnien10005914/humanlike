@@ -14,6 +14,9 @@ class WeatherTests(unittest.TestCase):
         self.assertEqual(weather_place("今天天氣如何"), "")
         self.assertEqual(weather_place("那我們聊聊天氣吧"), "")
         self.assertEqual(weather_place("天氣新聞音樂笑話"), "")
+        self.assertEqual(weather_place("幫我查一下呃臺北的天氣"), "臺北")
+        self.assertEqual(weather_place("呃臺北的天氣"), "臺北")
+        self.assertEqual(weather_place("幾月幾號的天氣"), "")
         self.assertTrue(weather_intent("新竹這週末適合出去玩嗎"))
         self.assertEqual(weather_when("高雄明天會下雨嗎"), "tomorrow")
         self.assertEqual(weather_when("這週末天氣"), "weekend")
@@ -21,6 +24,8 @@ class WeatherTests(unittest.TestCase):
     def test_local_names_geocode_to_the_right_city(self):
         self.assertEqual(geocode_query("高雄"), "Kaohsiung")
         self.assertEqual(geocode_query("東京"), "Tokyo")
+        self.assertEqual(geocode_query("臺北"), "Taipei")
+        self.assertEqual(geocode_query("呃臺北"), "Taipei")
         chosen = choose_location("高雄", [
             {"name": "高雄", "country": "中国", "population": 10, "latitude": 31.3, "longitude": 105.3},
             {"name": "高雄市", "country": "台湾", "population": 2700000, "latitude": 22.6, "longitude": 120.3},

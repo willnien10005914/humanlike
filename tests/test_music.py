@@ -15,6 +15,7 @@ class MusicAgentTests(unittest.TestCase):
         agent = MusicAgent(Path(tempfile.mkdtemp()))
         self.assertEqual(agent.interpret("播音樂"), {"skill": "saved"})
         self.assertEqual(agent.interpret("請幫我放一首歌"), {"skill": "saved"})
+        self.assertEqual(agent.interpret("那你可以播一個音樂嗎？"), {"skill": "saved"})
         self.assertEqual(agent.interpret("play some music"), {"skill": "saved"})
         self.assertEqual(agent.interpret("please play music"), {"skill": "saved"})
         self.assertEqual(agent.interpret("播一首輕鬆的音樂"), {"skill": "saved"})
@@ -23,12 +24,15 @@ class MusicAgentTests(unittest.TestCase):
         self.assertEqual(agent.interpret("播 Supernova"), {"skill": "title", "query": "Supernova"})
         self.assertEqual(agent.interpret("我想聽聖誕歌"), {"skill": "title", "query": "christmas songs official audio"})
         self.assertEqual(agent.interpret("播kpop"), {"skill": "title", "query": "kpop official audio"})
+        self.assertEqual(agent.interpret("kpop"), {"skill": "title", "query": "kpop official audio"})
+        self.assertEqual(agent.interpret("K popop"), {"skill": "title", "query": "kpop official audio"})
         self.assertEqual(agent.interpret("放一首 Christmas"), {"skill": "title", "query": "christmas songs official audio"})
         self.assertEqual(agent.interpret("播新聞"), {"skill": "news"})
         self.assertEqual(agent.interpret("播放 CNN 新聞"), {"skill": "news"})
         self.assertIsNone(agent.interpret("放輕鬆"))
         self.assertIsNone(agent.interpret("今天有什麼新聞"))
         self.assertIsNone(agent.interpret("講個笑話"))
+        self.assertIsNone(agent.interpret("你現在有什麼音樂可以播？"))
 
     def test_saved_skill_is_random_and_titles_are_reused(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -23,9 +23,9 @@ BREAKING = (
     "BBC global news podcast",
 )
 GENERIC = re.compile(
-    r"^(?:播放|點播|播|放|聽|來).{0,4}(?:音樂|歌曲|首歌)$|"
+    r"^(?:播放|點播|播|放|聽|來).{0,6}(?:一個|一首|首)?(?:音樂|歌曲|首歌)$|"
     r"^(?:隨機|隨便).{0,6}(?:音樂|歌曲|首歌)$|"
-    r"^(?:please)?play(?:some)?music$|"
+    r"^(?:please)?play(?:some|a|an)?(?:music|song)$|"
     r"^(?:播放|點播|播|放|聽|來).{0,6}(?:一首)?(?:輕鬆|輕快|放鬆|快樂|開心|安靜|舒緩)(?:的)?(?:音樂|歌曲|歌)$",
     re.I,
 )
@@ -35,14 +35,16 @@ NAMED = re.compile(
     re.I,
 )
 GENRE_QUERY = (
-    (re.compile(r"k-?pop|韓[語文團]", re.I), "kpop official audio"),
+    (re.compile(r"k[\s\-]?pop(?:op)?|韓[語文團](?:流行|音樂|歌)?", re.I), "kpop official audio"),
     (re.compile(r"christmas|xmas|聖誕", re.I), "christmas songs official audio"),
-    (re.compile(r"j-?pop|日[文語]歌", re.I), "jpop official audio"),
+    (re.compile(r"j[\s\-]?pop|日[文語]歌", re.I), "jpop official audio"),
     (re.compile(r"西洋|英文歌", re.I), "western pop hit official audio"),
     (re.compile(r"華語|中文歌|國語歌", re.I), "華語流行 官方音源"),
 )
-POLITE = re.compile(r"^(?:請|幫我|可以|我想|想要|想|來|給我|你|麻煩)+")
-GENERIC_QUERY = re.compile(r"^(?:音樂|歌曲|首歌|一首歌|歌|music|song|songs)$", re.I)
+POLITE = re.compile(
+    r"^(?:那|那麼|請|幫我|可以|能不能|可不可以|我想|想要|想|來|給我|你|妳|麻煩)+"
+)
+GENERIC_QUERY = re.compile(r"^(?:音樂|歌曲|首歌|一首歌|一個音樂|歌|music|song|songs)$", re.I)
 NEWS_PLAY = re.compile(
     r"^(?:播放|播|放|聽).{0,8}(?:新聞|快訊|breaking)|"
     r"(?:cnn|bbc).{0,16}(?:新聞|news|podcast)|"
@@ -110,15 +112,25 @@ class MusicAgent:
     def interpret(self, text):
         """Pick a skill. `saved` plays the library; `title` fetches that song."""
         stripped = POLITE.sub("", text.strip())
+        stripped = re.sub(r"[嗎呢啊呀吧喔哦～~？?！!。.\s]+$", "", stripped)
         compact = re.sub(r"[\W_]+", "", stripped, flags=re.UNICODE)
         if NEWS_PLAY.search(compact):
             return {"skill": "news"}
         if GENERIC.search(compact):
             return {"skill": "saved"}
-        if re.search(r"播放|點播|播|放|聽|play", stripped, re.I):
-            for pattern, mapped in GENRE_QUERY:
-                if pattern.search(stripped):
-                    return {"skill": "title", "query": mapped}
+        # Bare genre replies after「想聽哪種」:「kpop」「聖誕歌」.
+        for pattern, mapped in GENRE_QUERY:
+            if not pattern.search(stripped):
+                continue
+            rest = pattern.sub(" ", stripped)
+            rest = re.sub(
+                r"播放|點播|播|放|聽|play|音樂|歌曲|歌|的|一首|一個|一下|給我",
+                " ",
+                rest,
+                flags=re.I,
+            )
+            if not re.sub(r"[\W_]+", "", rest, flags=re.UNICODE):
+                return {"skill": "title", "query": mapped}
         match = NAMED.match(stripped)
         if not match:
             return None
@@ -131,6 +143,9 @@ class MusicAgent:
             return {"skill": "saved"}
         if len(query) < 2 or GENERIC_QUERY.fullmatch(re.sub(r"[\W_]+", "", query)):
             return {"skill": "saved"}
+        for pattern, mapped in GENRE_QUERY:
+            if pattern.search(query):
+                return {"skill": "title", "query": mapped}
         return {"skill": "title", "query": query[:60]}
 
     def forget(self, track):

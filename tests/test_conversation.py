@@ -10,8 +10,8 @@ import numpy as np
 
 import attention
 from conversation import (
-    Conversation, addressed_text, polish, requested_language, split_phrase, switch_only,
-    wants_media_stop, wants_stop,
+    Conversation, DATE_ASK, addressed_text, calendar_reply, polish, requested_language,
+    split_phrase, strip_language_request, switch_only, wants_media_stop, wants_stop,
 )
 from engines import FILLERS, PROMPTS, VOICES, Clip, Offline, Recognized, Voice, news_topic
 from knowledge import Knowledge
@@ -372,19 +372,32 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(requested_language("今天的台語新聞"))
 
     async def test_taiwanese_switches_and_returns(self):
+        self.assertEqual(self.session.voice, "female")
         await self.say("小安，你會說台語嗎？")
         self.assertEqual(self.session.language, "nan")
+        self.assertEqual(self.session.voice, "male")
         self.assertTrue(any(event["language"] == "nan" for event in self.wire.of("begin")))
+        self.assertTrue(any(event.get("value") == "male" for event in self.wire.of("voice")))
+        self.assertTrue(any("男聲" in event.get("text", "") for event in self.wire.of("notice")))
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
         await self.say("小安，用中文回答。")
         self.assertEqual(self.session.language, "zh")
+        self.assertEqual(self.session.voice, "male")  # stays on the forced male default
         await self.say("小安，用英文回答。")
         self.assertEqual(self.session.language, "en")
         await self.say("小安，用廣東話回答。")
         self.assertEqual(self.session.language, "yue")
+        self.assertEqual(self.session.voice, "male")
         await self.say("小安，請用閩南語。")
         self.assertEqual(self.session.language, "nan")
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
+
+    async def test_taiwanese_rejects_female_while_locked(self):
+        await self.say("小安，用台語回答。")
+        self.assertEqual(self.session.voice, "male")
+        await self.session.control({"type": "voice", "value": "female"})
+        self.assertEqual(self.session.voice, "male")
+        self.assertTrue(any("男聲" in event.get("text", "") for event in self.wire.of("notice")))
 
     async def test_profile_retrieval_and_clear(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -523,7 +536,42 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_noise_input("嗯…呃…那個…"))
         self.assertTrue(is_noise_input("。。。？？？"))
         self.assertFalse(is_noise_input("台北現在幾度"))
+        self.assertFalse(is_noise_input("kpop"))
+        self.assertFalse(is_noise_input("K popop"))
+        self.assertFalse(is_noise_input("yeah"))
         self.assertRegex(clock_reply("zh"), r"點")
+        self.assertTrue(DATE_ASK.search("你今天星期幾？"))
+        self.assertTrue(DATE_ASK.search("那你知道今天是幾月幾號嗎？"))
+        self.assertRegex(calendar_reply("今天是星期幾？", "zh"), r"星期")
+        self.assertRegex(calendar_reply("今天是幾月幾號？", "zh"), r"\d+月\d+號")
+        self.assertEqual(
+            strip_language_request("那你再講回中文，然後請問今天是星期幾？"),
+            "今天是星期幾",
+        )
+        self.assertFalse(switch_only("那你再講回中文，然後請問今天是星期幾？"))
+        self.assertEqual(requested_language("那你再講回中文，然後請問今天是星期幾？"), "zh")
+
+    async def test_switch_then_weekday_answers_remainder(self):
+        with patch("conversation.calendar_reply", return_value="今天是星期一。"):
+            await self.say("小安，那你再講回中文，然後請問今天是星期幾？")
+        texts = [event["text"] for event in self.wire.of("assistant")]
+        self.assertTrue(any(t.startswith("switch") for t in texts))
+        self.assertIn("今天是星期一。", texts)
+
+    async def test_date_ask_not_weather_followup(self):
+        self.b.weather_calls = []
+
+        async def weather(place, lang, when="current"):
+            self.b.weather_calls.append(place)
+            return {"place": place, "temperature": 18, "precipitation": 0.2, "code": 51}
+
+        self.b.weather = weather
+        await self.say("小安，幫我查一下台北的天氣。")
+        self.assertEqual(self.b.weather_calls, ["台北"])
+        before = len(self.b.weather_calls)
+        await self.say("小安，那你知道今天是幾月幾號嗎？")
+        self.assertEqual(len(self.b.weather_calls), before)
+        self.assertRegex(self.wire.of("assistant")[-1]["text"], r"\d+月\d+號")
 
     async def test_news_and_jokes_keep_going_until_stop(self):
         await self.say("小安，講個笑話。")

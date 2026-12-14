@@ -55,13 +55,30 @@ main { width: min(100% - 32px, 480px); margin: auto; padding: 10px 0 }
 }
 [data-state="standby"] .orb { opacity: .8 }
 [data-state="muted"] .orb { opacity: .5 }
-.meter { margin-top: 21px; display: flex; align-items: center; gap: 5px; height: 22px }
-.meter i { width: 3px; height: 6px; border-radius: 4px; background: var(--glow); opacity: .66 }
-[data-state="speaking"] .meter i, [data-state="playing"] .meter i, [data-state="listening"] .meter i { animation: wave .7s ease-in-out infinite alternate }
+.meter {
+  margin-top: 21px; display: flex; align-items: flex-end; justify-content: center;
+  gap: 5px; height: 28px;
+}
+.meter i {
+  width: 4px; border-radius: 4px; background: var(--glow); opacity: .75;
+  height: calc(5px + 20px * var(--level));
+  transition: height .08s linear, opacity .15s;
+}
+[data-state="speaking"] .meter i, [data-state="playing"] .meter i,
+[data-state="listening"] .meter i, [data-state="thinking"] .meter i,
+[data-state="searching"] .meter i, [data-state="ready"] .meter i,
+.stage.mic-hot .meter i {
+  animation: wave .55s ease-in-out infinite alternate;
+}
 .meter i:nth-child(2n) { animation-delay: -.42s }
 .meter i:nth-child(3n) { animation-delay: -.22s }
+.meter i:nth-child(1) { height: calc(4px + 14px * var(--level)) }
+.meter i:nth-child(2) { height: calc(6px + 18px * var(--level)) }
+.meter i:nth-child(3) { height: calc(8px + 22px * var(--level)) }
+.meter i:nth-child(4) { height: calc(6px + 18px * var(--level)) }
+.meter i:nth-child(5) { height: calc(4px + 14px * var(--level)) }
 @keyframes spin { to { transform: rotate(360deg) } }
-@keyframes wave { to { height: 17px } }
+@keyframes wave { to { filter: brightness(1.25); transform: scaleY(1.15) } }
 h1 { margin: 8px 0 0; font-size: 1.37rem; letter-spacing: .03em }
 .hint { margin: 8px 0 0; font-size: .86rem; line-height: 1.6 }
 #download { width: min(100%, 280px); margin-top: 12px }

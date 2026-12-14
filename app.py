@@ -101,7 +101,13 @@ async def socket(request):
         voice = "male" if login.get("voice") == "male" else "female"
         memory = Memory(RUNTIME_DIR / "memory", login.get("memory"))
         session = Conversation(ws, state["speech"], state["brain"], voice, prefs=login, memory=memory)
-        await session.emit("started", rate=state["speech"].rate, language=session.language, paused=session.sleeping)
+        await session.emit(
+            "started",
+            rate=state["speech"].rate,
+            language=session.language,
+            voice=session.voice,
+            paused=session.sleeping,
+        )
         await session.idle()
         await session.attention("paused" if session.sleeping else session.mode)
         budget = 100.

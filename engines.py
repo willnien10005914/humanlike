@@ -90,7 +90,7 @@ TAGS = {"p": "polite", "h": "happy", "a": "annoyed", "s": "sad"}
 PROMPTS = {
     "nan": {
         "hello": ("我佇遮，你講。",),
-        "switch": ("好，我這馬改用台語佮你講。",),
+        "switch": ("好，我這馬改用台語佮你講。台語模型干焦有男聲，我先改用男聲。",),
         "resume": ("好，我轉來矣。", "你講完矣喔。", "頭先講到佗位？"),
         "bridge": ("嗯，是啊。", "哦，知影矣。", "嗯哼。"),
         "search": ("等我查一下。", "好，我共你揣。"),
@@ -460,6 +460,7 @@ _WEATHER_FILLER = re.compile(
     r"小安|請問|請你|請|幫我|幫忙|可以|能不能|你|我|想|要|知道|告訴|說說|說|講|查一下|查一查|查詢|查|"
     r"看一下|看|今天|今日|現在|目前|而家|最近|明天|後天|週末|這週末|的|嗎|呢|啊|吧|呀|如何|怎麼樣|怎樣|怎麼|會不會|會唔會|"
     r"是不是|有沒有|有冇|一下|好嗎|多少|幾多|幾度|什麼|甚麼|聊聊|聊天|我們|你們|那個|這個|"
+    r"呃|嗯|欸|哎|哦|噢|"
     r"冷不冷|熱不熱|適合出去玩|出去玩|新聞|音樂|笑話|歌曲|播放|播|"
     r"\b(?:please|what|whats|what's|is|the|like|today|tomorrow|weekend|now|current|in|for|at|going|to|will|it|be|there|any|news|music|joke)\b",
     re.I,
@@ -499,17 +500,34 @@ def weather_place(text):
     """Return the city in a weather question, or empty when no place was named."""
     if not text or not weather_intent(text):
         return ""
+    # Block calendar questions that only got「天氣」appended by a buggy follow-up.
+    if re.search(r"幾月|幾號|星期幾|禮拜幾|日期", text or ""):
+        if not re.search(r"天氣|氣溫|下雨|幾度|temperature|rain|weather", text or "", re.I):
+            return ""
+        # 「幾月幾號的天氣」is nonsense — refuse city extraction.
+        if re.search(r"幾月幾號|星期幾|禮拜幾", text or "") and not re.search(
+            r"[\u3400-\u9fff]{2,4}(?:市|縣)?(?:的)?(?:天氣|氣溫|下雨)", text or ""
+        ):
+            return ""
     cleaned = _WEATHER_FILLER.sub(" ", text)
     cleaned = _WEATHER_ASK.sub(" ", cleaned)
+    cleaned = re.sub(r"^[呃嗯啊欸哎\s]+", "", cleaned.strip())
     match = re.search(r"[\u3400-\u9fff]{2,8}|[A-Za-z][A-Za-z .'-]{1,30}", cleaned)
     place = match.group(0).strip() if match else ""
-    if not place or _WEATHER_BLOCK.fullmatch(place):
+    place = re.sub(r"^[呃嗯啊欸哎]+", "", place)
+    if not place or _WEATHER_BLOCK.fullmatch(place) or re.search(r"幾月|幾號|星期|禮拜|日期", place):
         return ""
     return place
 
 
 def geocode_query(place):
-    return CITY_ALIASES.get(place, place)
+    place = (place or "").strip()
+    place = re.sub(r"^[呃嗯啊欸哎]+", "", place)
+    if place in CITY_ALIASES:
+        return CITY_ALIASES[place]
+    # ASR / traditional variants: 臺北 → try 台北 alias map via normalized form.
+    normalized = place.replace("臺", "台")
+    return CITY_ALIASES.get(normalized, CITY_ALIASES.get(place, normalized or place))
 
 
 def choose_location(place, results):

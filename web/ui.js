@@ -21,9 +21,9 @@ const labels = {
   standby: ["旁聽中", "要跟我說話時，叫我「小安」。"],
   ready: ["等待你說話", "這一輪可以直接接著說，不用再叫我。"],
   listening: ["聆聽中", "你可以自然地說話，不用按住按鈕。"],
-  thinking: ["思考中", "小安正在 Jetson 上組織回覆。"],
+  thinking: ["思考中", "仍在收音；球體與下方波形會隨音量跳動。小安正在組織回覆。"],
   playing: ["播放中", "這段會播完。要中途停，按「說停止」後說「請停止」。"],
-  searching: ["查資料中", "小安正在查找外部資訊。"],
+  searching: ["查資料中", "仍在收音；球體與下方波形會隨音量跳動。"],
   speaking: ["小安說話中", "你可以直接插話。"],
   muted: ["麥克風已靜音", "取消靜音後，說「小安」重新開始。"],
 };
@@ -44,7 +44,16 @@ function state(name) {
   byId("status").textContent = labels[name][0];
   byId("hint").textContent = (name === "standby" || (name === "ready" && mode.value === "direct"))
     ? attentionHints[call?.attention] || labels[name][1] : labels[name][1];
-  if (name !== "listening") stage.style.setProperty("--level", ".05");
+  // Keep live mic level during thinking so the orb/meter still prove the mic works.
+  if (name === "offline" || name === "muted" || name === "connecting") {
+    stage.style.setProperty("--level", ".05");
+  }
+}
+
+function paintMicLevel(level) {
+  const value = Math.min(1, Math.max(0, Number(level) || 0));
+  stage.style.setProperty("--level", value.toFixed(2));
+  stage.classList.toggle("mic-hot", value > 0.08);
 }
 
 function message(text) {
@@ -89,7 +98,13 @@ function language(c, data) {
   c.language = ["en", "yue", "nan"].includes(data.language) ? data.language : "zh";
   byId("cantonese").hidden = c.language !== "yue";
   byId("taiwanese").hidden = c.language !== "nan";
-  voice.disabled = c.language === "yue" || c.language === "nan";
+  const locked = c.language === "yue" || c.language === "nan";
+  voice.disabled = locked;
+  if (data.voice === "male" || data.voice === "female") {
+    voice.value = data.voice;
+  } else if (locked) {
+    voice.value = "male";
+  }
 }
 
 function seconds(ms) {
@@ -519,6 +534,9 @@ function receive(c, event) {
         send(c, {type: "mute", value: !!c.muted});
       }
       break;
+    case "voice":
+      if (data.value === "male" || data.value === "female") voice.value = data.value;
+      break;
     case "notice":
       c.work = false;
       message(data.text);
@@ -558,13 +576,13 @@ async function attachMicrophone(c) {
     mute.textContent = "無麥克風";
   };
   c.capture.port.onmessage = ({data}) => {
-    if (call !== c || !c.rate || c.cue || c.ws?.readyState !== WebSocket.OPEN) return;
+    if (call !== c) return;
+    // Always paint level while the mic is open (including thinking/searching).
+    if (!c.muted || c.holdPlay) paintMicLevel(data.level * 12);
+    if (!c.rate || c.cue || c.ws?.readyState !== WebSocket.OPEN) return;
     if (c.holdPlay ? !c.hearStop : c.muted) return;
     if (c.ws.bufferedAmount > 8192) { c.dropped++; return; }
     c.ws.send(data.buffer);
-    if (stage.dataset.state === "listening") {
-      stage.style.setProperty("--level", Math.min(1, data.level * 10).toFixed(2));
-    }
   };
   c.hasMic = true;
   c.hasSpeaker = true;

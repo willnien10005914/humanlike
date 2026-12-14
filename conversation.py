@@ -33,7 +33,9 @@ JOKE_ASK = re.compile(
     re.I,
 )
 MUSIC_ASK = re.compile(
-    r"(?:流行歌|熱門歌|推薦歌|歌單|最近.*歌|有什麼歌)|(?:pop|hit) songs?|music chart",
+    r"(?:流行歌|熱門歌|推薦歌|歌單|最近.*歌|有什麼歌|有哪些歌|有什麼音樂|有哪些音樂|"
+    r"可以播什麼|能播什麼|現在有什麼.{0,4}(?:音樂|歌))|"
+    r"(?:pop|hit) songs?|music chart|what(?: songs?| music) (?:can|do) you (?:play|have)",
     re.I,
 )
 KNOWLEDGE_VERSION = re.compile(
@@ -127,6 +129,12 @@ NAMED_CHATTER = re.compile(r"^(?:(?:請問|你好)[，,\s]*)?(?:[\u3400-\u9fff]{
 DIRECT_REQUEST = re.compile(r"^(?:請問|請你|麻煩你|可以請你|能不能請你|幫我(?:查|搜尋)|"
                             r"(?:could you|can you|would you|please (?:tell|help|explain|look up))\b)", re.I)
 MODES = ("wake", "semantic", "direct")
+# MMS Min Nan and Yue VITS ship a single speaker id (male-sounding).
+SINGLE_SPEAKER_LANGS = frozenset({"nan", "yue"})
+VOICE_LOCK_NOTICE = {
+    "nan": "台語本機模型只有男聲，已先改成男聲。",
+    "yue": "廣東話本機模型只有單一聲線，已先改成男聲。",
+}
 AUDIO_TAIL_SECONDS = .26
 TRIP = {
     "zh": "我會先挑台南。早上逛安平古堡，中午吃牛肉湯，傍晚去漁光島看夕陽，一天剛剛好。",
@@ -242,15 +250,20 @@ def is_noise_input(text):
         return True
     if re.fullmatch(r"(?:嗯+|呃+|那個+|嗯那個|呃那個)+", compact):
         return True
+    # Short real replies like「kpop」「yeah」must not look like mash.
     if re.fullmatch(r"[a-zA-Z]{4,}", compact) and not re.search(
-        r"(?:weather|news|music|joke|hello|please|stop|time|clock|help)", compact, re.I
+        r"(?:weather|news|music|joke|hello|please|stop|time|clock|help|"
+        r"k-?pop|j-?pop|pop|rock|jazz|blues|metal|disco|indie|folk|punk|soul|yeah|okay)",
+        compact,
+        re.I,
     ):
         lower = compact.lower()
         if re.search(r"asdf|qwer|zxcv|hjkl|yuiop|fghj|asdfghjkl", lower):
             return True
-        if len(set(lower)) <= max(3, len(lower) // 4):
-            return True
         if re.fullmatch(r"(?:asdf+|qwer+|zxcv+|hjkl+|aaa+|bbb+|test)+", lower):
+            return True
+        # Low alphabet diversity is only suspicious for longer gibberish.
+        if len(compact) >= 6 and len(set(lower)) <= max(3, len(lower) // 4):
             return True
     return False
 
@@ -260,10 +273,14 @@ def is_followup_only(text):
     return bool(MORE.fullmatch(compact) or SHORT.fullmatch(compact))
 
 
-def clock_reply(lang="zh"):
+def _taipei_now():
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    now = datetime.now(ZoneInfo("Asia/Taipei"))
+    return datetime.now(ZoneInfo("Asia/Taipei"))
+
+
+def clock_reply(lang="zh"):
+    now = _taipei_now()
     hour = now.hour
     minute = now.minute
     if lang == "en":
@@ -273,6 +290,58 @@ def clock_reply(lang="zh"):
     if minute == 0:
         return f"現在是{period}{h12}點整。"
     return f"現在是{period}{h12}點{minute}分。"
+
+
+_WEEKDAYS = {
+    "zh": ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"),
+    "yue": ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"),
+    "nan": ("拜一", "拜二", "拜三", "拜四", "拜五", "拜六", "禮拜"),
+    "en": ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"),
+}
+
+
+def calendar_reply(text, lang="zh"):
+    """Answer weekday / calendar-date questions from the system clock (Asia/Taipei)."""
+    now = _taipei_now()
+    weekday = _WEEKDAYS.get(lang, _WEEKDAYS["zh"])[now.weekday()]
+    want_weekday = bool(re.search(r"星期幾|禮拜幾|星期几|禮拜几|what day|day of the week", text or "", re.I))
+    want_date = bool(re.search(r"幾月幾號|几月几号|幾號|几号|什麼日子|什么日子|日期|what(?:'s| is) (?:the )?date", text or "", re.I))
+    if lang == "en":
+        if want_weekday and not want_date:
+            return f"Today is {weekday}."
+        if want_date and not want_weekday:
+            return now.strftime("Today is %B %d.")
+        return f"Today is {weekday}, {now.strftime('%B %d')}."
+    date_line = f"{now.month}月{now.day}號"
+    if want_weekday and not want_date:
+        return f"今天是{weekday}。"
+    if want_date and not want_weekday:
+        return f"今天是{date_line}。"
+    return f"今天是{weekday}，{date_line}。"
+
+
+def strip_language_request(text):
+    """Remove language-switch phrasing so the remaining question can still be answered."""
+    if not text:
+        return ""
+    cleaned = text
+    # Allow discourse +「再」before the switch verb:「那你再講回中文，然後請問…」
+    cleaned = re.sub(
+        r"(?:那你|那麼|那|請你|請|麻煩|可以)?"
+        r"(?:再)?"
+        r"(?:講回|改回|換回|切回|改成|換成|切成|改用|換用|講返|說回|用|講|說|轉|換|改|切)"
+        r"(?:回|成|成用|返)?"
+        r"(?:廣東話|粵語|廣州話|普通話|國語|中文|華文|華語|英文|英語|台語|臺語|台灣話|臺灣話|閩南語|閩南話|"
+        r"(?:in|speak|use|switch to)\s+(?:Mandarin|Chinese|English|Cantonese|Taiwanese|Hokkien))",
+        " ",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(r"(?:然後|接著|並且|而且|跟我)", " ", cleaned)
+    cleaned = re.sub(r"(?:請問|問一下|告訴我)", " ", cleaned)
+    cleaned = re.sub(r"^(?:那你|那麼|那|你)+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ，,。.!！？?、")
+    return cleaned
 
 
 NOISE_REPLY = {
@@ -301,6 +370,12 @@ TW_HISTORY = re.compile(
 CLOCK_ASK = re.compile(
     r"(?:現在|目前).{0,4}(?:幾點|什麼時候|時間)|幾點了|現在時間|"
     r"what(?:'s| is) the time|what time is it|current time",
+    re.I,
+)
+DATE_ASK = re.compile(
+    r"星期幾|禮拜幾|星期几|禮拜几|幾月幾號|几月几号|幾號|几号|什麼日子|什么日子|今天日期|今日日期|"
+    r"(?:今天|今日|而家).{0,4}(?:星期|禮拜|日期)|"
+    r"what day(?: is it)?|day of the week|what(?:'s| is) (?:the )?date|what(?:'s| is) today(?:'s)? date",
     re.I,
 )
 CAPS_ASK = re.compile(
@@ -338,6 +413,7 @@ def polish(line, lang):
 
 
 def switch_only(text):
+    rest = strip_language_request(text)
     rest = re.sub(
         r"請|麻煩|幫我|你|妳|以後|接下來|現在|可以|能不能|可不可以|不要|別再|別|唔好|唔該|唔使|停止|再|"
         r"回答|回覆|切換到|切換|改成|廣東話|廣州話|普通話|國語|中文|英文|英語|粵語|會|"
@@ -345,9 +421,19 @@ def switch_only(text):
         r"用|講|說|轉|換|改|切|返|回|來|"
         r"廣東話|粵語|廣州話|中文|國語|普通話|華語|英文|英語|"
         r"台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|"
-        r"mandarin|english|cantonese|taiwanese|hokkien|minnan|min nan|speak|switch|use|吧|啊|呀|嗎|呢|了|喔|啦|好嗎|一下",
-        "", text, flags=re.I)
+        r"mandarin|english|cantonese|taiwanese|hokkien|minnan|min nan|speak|switch|use|吧|啊|呀|嗎|呢|了|喔|啦|好嗎|一下|"
+        r"那|然後|接著|並且|而且|跟我|問一下|告訴我|請問",
+        "", rest, flags=re.I)
     return not COMPACT.sub("", rest)
+
+
+async def _ack_switch_then_reply(session, text, voice, lang, style, speed):
+    """If the user switches language and also asks something, answer the remainder."""
+    remainder = strip_language_request(text)
+    await session.say(voice, lang, "switch")
+    if remainder and not switch_only(text):
+        # Avoid stacking the language-switch sentence into the LLM prompt again.
+        await session.reply(remainder, voice, lang, style, speed)
 
 
 def addressed_text(text):
@@ -431,6 +517,8 @@ class Conversation:
         self.configure(prefs or {})
         if (prefs or {}).get("language") in ("en", "yue", "nan"):
             self.language = prefs["language"]
+        if self.language in SINGLE_SPEAKER_LANGS:
+            self.voice = "male"
 
     def configure(self, data):
         if data.get("voice") in ("male", "female"):
@@ -444,6 +532,23 @@ class Conversation:
             self.mode = data["mode"]
         if isinstance(data.get("fillers"), bool):
             self.use_fillers = data["fillers"]
+        # Single-speaker TTS cannot honour female; keep the preference on male.
+        if self.language in SINGLE_SPEAKER_LANGS:
+            self.voice = "male"
+
+    async def adopt_language(self, lang, *, remind=False):
+        """Switch reply language; for nan/yue force male and optionally warn once."""
+        previous = self.language
+        self.language = lang
+        locked = lang in SINGLE_SPEAKER_LANGS
+        changed_voice = False
+        if locked and self.voice != "male":
+            self.voice = "male"
+            changed_voice = True
+            await self.emit("voice", value="male")
+        if remind and locked and (previous != lang or changed_voice):
+            await self.emit("notice", text=VOICE_LOCK_NOTICE[lang], kind="info")
+        return changed_voice
 
     def active(self):
         return time.monotonic() < self.active_until
@@ -524,11 +629,18 @@ class Conversation:
     async def control(self, data):
         typ = data.get("type")
         if typ == "voice" and data.get("value") in ("male", "female"):
-            self.voice = data["value"]
+            if self.language in SINGLE_SPEAKER_LANGS and data["value"] != "male":
+                self.voice = "male"
+                await self.emit("voice", value="male")
+                await self.emit("notice", text=VOICE_LOCK_NOTICE[self.language], kind="info")
+            else:
+                self.voice = data["value"]
         elif typ == "settings":
             self.configure(data)
             await self.emit("applied", style=self.style, speed=self.speed, mode=self.mode,
                             voice=self.voice, fillers=self.use_fillers)
+            if self.language in SINGLE_SPEAKER_LANGS:
+                await self.emit("voice", value="male")
             if self.state in ("ready", "standby"):
                 await self.idle()
                 await self.attention("paused" if self.sleeping else self.mode)
@@ -724,23 +836,31 @@ class Conversation:
         self.offered = False
 
     async def with_cues(self, work, voice, lang, style):
-        """Optionally play a short filler while real work is still pending.
+        """Optionally play one short filler while real work is still pending.
 
-        Default is off (wait for the model only). Turn on「語助詞」in the UI for random cues.
+        Default is off. When on: at most one opener, then at most one bridge — never stack
+        two「好／好的」back-to-back from a broken wait loop.
         """
         future = asyncio.ensure_future(work)
         try:
             if not self.use_fillers:
                 return await future
-            while not self.bridged:
-                opening = not self.first_audio
+            opener_done = self.first_audio
+            while True:
+                opening = not opener_done
+                if self.bridged and not opening:
+                    break
                 deadline = self.last_endpoint + FILLER_SECONDS if opening else self.audio_until + .75
                 done, _ = await asyncio.wait((future,), timeout=max(0, deadline - time.monotonic()))
                 if done:
                     break
-                kind = f"filler:{style}" if opening else "bridge"
-                self.bridged = not opening
-                await self.play(self.pick(voice, lang, kind).pcm)
+                if opening:
+                    await self.play(self.pick(voice, lang, f"filler:{style}").pcm)
+                    opener_done = True
+                else:
+                    await self.play(self.pick(voice, lang, "bridge").pcm)
+                    self.bridged = True
+                    break
             return await future
         finally:
             if not future.done():
@@ -1032,14 +1152,24 @@ class Conversation:
             kind = None
         place = weather_place(text)
         when = weather_when(text)
-        if not place and previous and (weather_intent(previous) or weather_place(previous)):
-            # 「那東京呢？」keep weather intent and take the new city fragment.
+        # 「那東京呢？」only — never treat date/time/weekday questions as a city follow-up.
+        if (
+            not place
+            and previous
+            and (weather_intent(previous) or weather_place(previous))
+            and not DATE_ASK.search(text)
+            and not CLOCK_ASK.search(text)
+            and not weather_intent(text)
+        ):
             frag = re.sub(r"^(?:那|那麼|换|換|那裡|那里)", "", text.strip())
-            frag = re.sub(r"[嗎呢啊呀？?]+$", "", frag).strip()
-            if frag and not re.search(r"新聞|音樂|笑話|播歌|播放", frag):
-                place = weather_place(f"{frag}天氣") or (frag if len(frag) <= 12 else "")
-        if weather_intent(text) or place:
-            if place and re.search(r"新聞|音樂|笑話", place):
+            frag = re.sub(r"[嗎呢啊呀？?\s]+$", "", frag).strip()
+            frag = re.sub(r"^[呃嗯啊欸那個]+", "", frag)
+            if frag and len(frag) <= 8 and not re.search(r"新聞|音樂|笑話|播歌|播放|知道|日期|星期|禮拜", frag):
+                place = weather_place(f"{frag}的天氣") or (
+                    frag if re.fullmatch(r"[\u3400-\u9fffA-Za-z .'-]{2,8}", frag) else ""
+                )
+        if (weather_intent(text) or place) and not DATE_ASK.search(text) and not CLOCK_ASK.search(text):
+            if place and re.search(r"新聞|音樂|笑話|幾月|幾號|星期|禮拜", place):
                 place = ""
             if place:
                 kind = "weather"
@@ -1074,8 +1204,11 @@ class Conversation:
             await self.perform_music(text, plan, voice, lang)
             return
         await self.remind_download(voice)
-        if CLOCK_ASK.search(text):
+        if CLOCK_ASK.search(text) and not DATE_ASK.search(text):
             quick = clock_reply(lang)
+            kind = None
+        if DATE_ASK.search(text):
+            quick = calendar_reply(text, lang)
             kind = None
         if CAPS_ASK.search(text):
             quick = CAPABILITIES[lang]
@@ -1103,11 +1236,32 @@ class Conversation:
             await self.speak_joke(voice, lang, speed)
             return
         if MUSIC_ASK.search(text):
-            cached = self.knowledge.offline_answer(text, lang, kind="music")
-            if cached and cached.get("quick"):
-                quick = cached["quick"]
-                results = cached.get("results") or []
+            library = [track for track in self.music.tracks() if track.get("genre") != "news"]
+            if library:
+                titles = "、".join(track["title"][:24] for track in library[:5])
+                more = "也可以直接說播 kpop、聖誕歌，或歌名。"
+                quick = {
+                    "zh": f"現在可以播：{titles}。{more}",
+                    "yue": f"而家可以播：{titles}。也可以直接講播 kpop、聖誕歌，或者歌名。",
+                    "nan": f"這馬會當播：{titles}。嘛會當直接講播 kpop、聖誕歌，抑是歌名。",
+                    "en": f"I can play: {titles}. Or say play kpop, a Christmas song, or a title.",
+                }[lang]
+                results = [{"title": track["title"], "url": f"local://music/{track['id']}"} for track in library[:5]]
                 kind = None
+            else:
+                cached = self.knowledge.offline_answer(text, lang, kind="music")
+                if cached and cached.get("quick"):
+                    quick = cached["quick"]
+                    results = cached.get("results") or []
+                    kind = None
+                else:
+                    quick = {
+                        "zh": "曲庫還在準備，跟我說播 kpop、聖誕歌，或歌名，我去找。",
+                        "yue": "歌庫仲準備緊，你講播 kpop、聖誕歌，或者歌名，我幫你搵。",
+                        "nan": "歌庫猶佇準備，你講播 kpop、聖誕歌，抑是歌名，我去揣。",
+                        "en": "The library is still warming up. Say play kpop, a Christmas song, or a title.",
+                    }[lang]
+                    kind = None
         if SIMPLIFY_ASK.search(text) and self.history:
             last = next((m["content"] for m in reversed(self.history) if m.get("role") == "assistant"), "")
             if last:
@@ -1129,7 +1283,8 @@ class Conversation:
             place = place or weather_place(text)
             when = when or weather_when(text)
             await self.status("searching")
-            if not self.first_audio:
+            # When語助詞 is on, with_cues owns the wait audio — avoid a second「好／查一下」.
+            if not self.first_audio and not self.use_fillers:
                 await self.play(self.pick(voice, lang, "search").pcm)
             info = None
             try:
@@ -1156,10 +1311,11 @@ class Conversation:
                 await self.stop_research()
             await self.status("searching")
             lookup_started = time.monotonic()
-            if kind == "news":
-                await self.play(self.pick(voice, lang, "later").pcm)
-            elif not self.first_audio:
-                await self.play(self.pick(voice, lang, "search").pcm)
+            if not self.use_fillers:
+                if kind == "news":
+                    await self.play(self.pick(voice, lang, "later").pcm)
+                elif not self.first_audio:
+                    await self.play(self.pick(voice, lang, "search").pcm)
             try:
                 results = await self.with_cues(self.brain.lookup(kind, query, lang), voice, lang, style)
             except Offline as exc:
@@ -1342,15 +1498,19 @@ class Conversation:
             self.active_until = time.monotonic() + WINDOW_SECONDS
             requested = requested_language(text)
             if requested:
-                self.language = requested
-            await self.emit("begin", turn=self.epoch, language=self.language)
+                await self.adopt_language(requested, remind=True)
+            await self.emit("begin", turn=self.epoch, language=self.language, voice=self.voice)
             # Keep the user's typed characters as-is (do not force 台→臺 in the transcript).
             await self.emit("user", turn=self.epoch, text=text)
             await self.status("thinking")
+            style = self.style
+            speed = self.speed * STYLES[self.style]["speed"]
             if requested and switch_only(text):
                 await self.say(self.voice, self.language, "switch")
+            elif requested:
+                await _ack_switch_then_reply(self, text, self.voice, self.language, style, speed)
             else:
-                await self.reply(text, self.voice, self.language, self.style, self.speed * STYLES[self.style]["speed"])
+                await self.reply(text, self.voice, self.language, style, speed)
             if self.output_pending:
                 await self.play(bytes(round(self.speech.rate * AUDIO_TAIL_SECONDS) * 2))
                 await self.perf(generation=millis(self.last_endpoint))
@@ -1453,8 +1613,8 @@ class Conversation:
             self.active_until = time.monotonic() + WINDOW_SECONDS
             requested = requested_language(text)
             if requested:
-                self.language = requested
-            await self.emit("begin", turn=self.epoch, language=self.language)
+                await self.adopt_language(requested, remind=True)
+            await self.emit("begin", turn=self.epoch, language=self.language, voice=self.voice)
             if woke:
                 await self.attention("addressed")
             await self.status("listening")
@@ -1465,10 +1625,14 @@ class Conversation:
                     await self.play(self.pick(self.voice, self.language, "resume").pcm)
                 else:
                     await self.say(self.voice, self.language, "resume")
+            style = self.style
+            speed = self.speed * STYLES[self.style]["speed"]
             if requested and switch_only(text):
                 await self.say(self.voice, self.language, "switch")
+            elif requested and text:
+                await _ack_switch_then_reply(self, text, self.voice, self.language, style, speed)
             elif text:
-                await self.reply(text, self.voice, self.language, self.style, self.speed * STYLES[self.style]["speed"])
+                await self.reply(text, self.voice, self.language, style, speed)
             elif not resumed:
                 await self.play(self.pick(self.voice, self.language, "hello").pcm)
             if self.output_pending:
