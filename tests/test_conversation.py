@@ -10,7 +10,7 @@ import numpy as np
 
 import attention
 from conversation import (
-    Conversation, DATE_ASK, addressed_text, calendar_reply, polish, requested_language,
+    Conversation, DATE_ASK, addressed_text, calendar_reply, mostly_cjk, polish, requested_language,
     split_phrase, strip_language_request, switch_only, wants_media_stop, wants_stop,
 )
 from engines import FILLERS, PROMPTS, VOICES, Clip, Offline, Recognized, Voice, news_topic
@@ -275,7 +275,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         }], refreshed_at="2026-12-14T07:00:00")
         self.b.offline = True
 
-        async def weather(place, lang):
+        async def weather(place, lang, when="current"):
             raise Offline("ClientConnectorError")
 
         self.b.weather = weather
@@ -367,6 +367,11 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requested_language("換成國語"), "zh")
         self.assertEqual(requested_language("用中文回答"), "zh")
         self.assertEqual(requested_language("用英文回答"), "en")
+        self.assertEqual(requested_language("please reply in english"), "en")
+        self.assertTrue(switch_only("please reply in english"))
+        self.assertFalse(switch_only("please reply in english, what is two plus two"))
+        self.assertTrue(mostly_cjk("今天天氣很好。"))
+        self.assertFalse(mostly_cjk("The weather is nice today."))
         self.assertEqual(requested_language("不要講台語，用廣東話"), "yue")
         self.assertEqual(requested_language("不要講台語"), "zh")
         self.assertIsNone(requested_language("今天的台語新聞"))
@@ -485,8 +490,8 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.session.use_fillers = True
         with patch.object(self.b, "stream", slow), patch("conversation.FILLER_SECONDS", .01):
             await self.say("小安，幫個忙。")
-        self.assertEqual([a["pcm"] for a in self.wire.of("audio")][:3],
-                         [b"\x12\x34", b"\x12\x34", b"\x30\x40"])
+        self.assertEqual([a["pcm"] for a in self.wire.of("audio")][:2],
+                         [b"\x12\x34", b"\x30\x40"])
 
     def test_attention_decisions_and_assets(self):
         base = dict(mode="semantic", active=True, gap=0., named=False, noisy=False, garbled=False, seconds=2.)
@@ -719,7 +724,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.b.streamed)
 
     async def test_city_weather_reports_temperature_and_rain(self):
-        async def weather(place, lang):
+        async def weather(place, lang, when="current"):
             self.b.asked = place, lang
             return {"place": place, "temperature": 18.2, "precipitation": 1.2, "code": 61}
 

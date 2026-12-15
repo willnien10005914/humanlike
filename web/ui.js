@@ -95,7 +95,10 @@ async function memoryKey() {
 }
 
 function language(c, data) {
-  c.language = ["en", "yue", "nan"].includes(data.language) ? data.language : "zh";
+  if (["zh", "en", "yue", "nan"].includes(data?.language)) {
+    c.language = data.language;
+    try { localStorage.setItem("humanlike-language", c.language); } catch { /* private mode */ }
+  }
   byId("cantonese").hidden = c.language !== "yue";
   byId("taiwanese").hidden = c.language !== "nan";
   const locked = c.language === "yue" || c.language === "nan";
@@ -107,26 +110,93 @@ function language(c, data) {
   }
 }
 
+function paintModelProgress(data) {
+  const box = byId("download");
+  const bar = byId("download-bar");
+  if (!data || data.phase === "idle" || data.phase === "ready") {
+    hideDownload();
+    return;
+  }
+  if (data.phase === "error") {
+    hideDownload();
+    message(data.error || "更換模型失敗。");
+    return;
+  }
+  const labels = {download: "正在下載模型", load: "正在載入模型"};
+  box.hidden = false;
+  byId("download-label").textContent = `${labels[data.phase] || "更換模型"} ${Number(data.percent) || 0}%`;
+  bar.style.width = `${Math.max(0, Math.min(100, Number(data.percent) || 0))}%`;
+}
+
+let llmPoll = 0;
+function watchModel() {
+  clearInterval(llmPoll);
+  llmPoll = setInterval(async () => {
+    try {
+      const data = await fetch("/api/llm").then((response) => response.json());
+      paintModelProgress(data);
+      if (data.phase === "ready") {
+        clearInterval(llmPoll);
+        if (!call) message("模型已就緒，請按開始通話。");
+        if (data.current) byId("llm").value = data.current;
+      } else if (data.phase === "error" || data.phase === "idle") {
+        clearInterval(llmPoll);
+        if (data.current) byId("llm").value = data.current;
+      }
+    } catch { /* keep polling until the server answers */ }
+  }, 1000);
+}
+
+function paintPlan(c, plan) {
+  const box = byId("plan");
+  if (!plan || plan.status === "CANCELLED") {
+    box.hidden = true;
+    c.planId = null;
+    return;
+  }
+  c.planId = plan.id;
+  box.hidden = false;
+  const titles = {
+    RESEARCHING: "正在研究計畫",
+    READY_FOR_REVIEW: "計畫好了",
+    COMPLETED: "已記錄同意",
+    FAILED: "計畫沒有完成",
+  };
+  byId("plan-title").textContent = titles[plan.status] || plan.title || "計畫";
+  byId("plan-body").textContent = plan.body || plan.title || "";
+  byId("plan-execute").hidden = plan.status !== "READY_FOR_REVIEW";
+}
+
 function seconds(ms) {
   return Number.isFinite(ms) ? `${(ms / 1000).toFixed(2)} s` : "—";
 }
 
 function renderPerf(c) {
   const m = c.metrics;
-  for (const key of ["asr", "attention", "retrieval", "search", "llm", "tts", "buffer"]) {
+  for (const key of ["asr", "attention", "retrieval", "search", "llm", "tts"]) {
     byId(`metric-${key}`).textContent = seconds(m[key]);
   }
   byId("metric-network").textContent = seconds(c.rtt);
   byId("metric-voice").textContent = Number.isFinite(m.similarity)
     ? `${m.similarity.toFixed(2)} / ${Number.isFinite(m.volume_gap) ? `${m.volume_gap > 0 ? "+" : ""}${m.volume_gap.toFixed(1)} dB` : "—"}` : "—";
+  const e2e = byId("metric-e2e");
+  if (e2e) e2e.textContent = seconds(m.first_audio);
   byId("metric-recording").textContent = `${seconds(m.recording)} / ${seconds(m.vad_silence)}`;
   byId("metric-answer").textContent = `${seconds(m.first_audio)} / ${seconds(m.answer)}`;
+  const tps = Number.isFinite(m.llm_tps) ? `${m.llm_tps.toFixed(1)} tok/s` : "—";
+  const ttft = seconds(m.ttft ?? m.llm);
+  const total = seconds(m.llm_total);
+  byId("metric-tps").textContent = `${tps} · 首 token ${ttft} · 生成 ${total}`;
+  byId("metric-buffer").textContent =
+    `${seconds(m.buffer)} · 佇列 ${Number.isFinite(m.queue) ? m.queue : "—"} · ${m.stage || "—"}`;
   const names = {asr: "錄音後的語音辨識", attention: "注意力判斷", search: "外部搜尋",
     llm: "LLM 首字推論", tts: "首段語音合成"};
   const slowest = Object.keys(names).filter((key) => Number.isFinite(m[key]))
     .sort((a, b) => m[b] - m[a])[0];
-  let summary = "說一句話，就能看到錄音、網路和本機推論各花多久。";
-  if (slowest) summary = `已量到的最慢伺服器步驟：${names[slowest]}（${seconds(m[slowest])}）。`;
+  let summary = Number.isFinite(m.first_audio)
+    ? `聽完問題到開始出聲 ${seconds(m.first_audio)}。`
+    : "說一句話，就能看到錄音、網路和本機推論各花多久。";
+  if (slowest) summary += ` 最慢步驟：${names[slowest]}（${seconds(m[slowest])}）。`;
   if (c.dropped) summary += ` 手機端偵測到 ${c.dropped} 個音訊封包因網路積壓未送出。`;
   else if (c.rtt > 350) summary += " 網路往返也偏高。";
   byId("perf-summary").textContent = summary;
@@ -326,7 +396,7 @@ function play(c, pcm) {
     }
   };
   c.sources.add(source);
-  if (c.next < c.audio.currentTime) c.next = c.audio.currentTime + .055;
+  if (c.next < c.audio.currentTime) c.next = c.audio.currentTime + (c.holdPlay ? .02 : .01);
   if (c.metrics.buffer === undefined) {
     c.metrics.buffer = Math.max(0, (c.next - c.audio.currentTime) * 1000);
     renderPerf(c);
@@ -460,12 +530,20 @@ function receive(c, event) {
       c.waitState = "thinking";
       break;
     case "clear":
-      if (c.holdPlay) break;
+      c.holdPlay = false;
+      c.hearStop = false;
       c.work = false;
+      c.finished = false;
       if (c.cue) cancelCue(c);
       clearAudio(c);
-      c.turn = data.turn;
-      c.waitState = "thinking";
+      if (data.turn != null) c.turn = data.turn;
+      c.waitState = "ready";
+      state("ready");
+      break;
+    case "llm":
+      paintModelProgress(data);
+      if (data.phase === "ready") stop(c, "模型已就緒，請按開始通話。");
+      else if (data.phase === "error") stop(c, data.error || "更換模型失敗，請再按開始通話。");
       break;
     case "end_audio":
       if (c.turn === data.turn) {
@@ -536,6 +614,9 @@ function receive(c, event) {
       break;
     case "voice":
       if (data.value === "male" || data.value === "female") voice.value = data.value;
+      break;
+    case "plan":
+      paintPlan(c, data.plan);
       break;
     case "notice":
       c.work = false;
@@ -609,7 +690,8 @@ login.addEventListener("submit", async (event) => {
   const c = {
     muted: false, holdPlay: false, hearStop: false, turn: 0, rate: 0, next: 0, finished: false,
     waitState: "thinking", sources: new Set(), online: false, startedOnce: false, retries: 0,
-    language: "zh", metrics: {}, dropped: 0, hasMic: false, hasSpeaker: false, textOnly: false,
+    language: ["zh", "en", "yue", "nan"].includes(localStorage.getItem("humanlike-language"))
+      ? localStorage.getItem("humanlike-language") : "zh", metrics: {}, dropped: 0, hasMic: false, hasSpeaker: false, textOnly: false,
   };
   call = c;
   message("");
@@ -656,6 +738,21 @@ login.addEventListener("submit", async (event) => {
   }
 });
 
+byId("llm").addEventListener("change", () => {
+  const id = byId("llm").value;
+  if (call?.online) send(call, {type: "llm", value: id});
+  else {
+    fetch("/api/llm", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({id}),
+    }).catch(() => message("現在無法更換模型。"));
+    watchModel();
+  }
+});
+fetch("/api/llm").then((response) => response.json()).then((data) => {
+  if (data.current && byId("llm").querySelector(`option[value="${data.current}"]`)) byId("llm").value = data.current;
+}).catch(() => {});
 for (const el of [voice, tone, mode, speed]) {
   el.addEventListener("change", () => { if (call?.online) send(call, {type: "settings", ...settings()}); });
 }
@@ -680,6 +777,12 @@ halt.addEventListener("click", () => {
   state("ready");
   send(c, {type: "halt"});
 });
+for (const [id, action] of [["plan-review", "review"], ["plan-execute", "execute"], ["plan-dismiss", "dismiss"]]) {
+  byId(id).addEventListener("click", () => {
+    if (!call?.online || !call.planId) return;
+    send(call, {type: "plan", action, id: call.planId});
+  });
+}
 fillers.addEventListener("click", () => {
   paintFillers(fillers.getAttribute("aria-pressed") !== "true");
   if (call?.online) send(call, {type: "settings", ...settings()});
@@ -688,6 +791,11 @@ unstable.addEventListener("click", () => {
   const c = call;
   if (!c?.startedOnce) return;
   releaseFloor(c);
+  // Drop audio already on the way. The server also clears its queue before the new line.
+  c.turn = (c.turn || 0) + 1;
+  c.finished = false;
+  c.work = false;
+  state("ready");
   send(c, {type: "unstable"});
 });
 byId("composer").addEventListener("submit", (event) => {

@@ -102,6 +102,14 @@ button[aria-pressed="true"] { border-color: #9ab5ff; color: #b4c8ff }
 .primary { color: #151a2d; background: #b2c2ff; border: 0; font-weight: 700 }
 .hangup { color: #ffb5bc; background: #3a202a }
 .voices { flex: 1; display: flex; gap: 5px; align-items: center }
+.plan {
+  margin-top: 10px; padding: 10px 12px; border-radius: 12px;
+  background: #1c2436; border: 1px solid #ffffff18;
+}
+.plan strong { display: block; margin-bottom: 4px }
+.plan p { margin: 0 0 8px; color: #d5dced; font-size: .92rem }
+.plan-actions { display: flex; gap: 6px; flex-wrap: wrap }
+.plan-actions button { font: inherit; padding: 6px 10px; border-radius: 999px; border: 0; background: #2c3958; color: inherit }
 label { font-size: .8rem }
 .settings { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr); gap: 8px; margin-top: 12px }
 .settings select { display: block; width: 100%; margin-top: 4px; font-size: .88rem }

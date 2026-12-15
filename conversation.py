@@ -11,6 +11,7 @@ import numpy as np
 from zhconv import convert
 
 from attention import IGNORED_EVENTS, MIN_ENROLL_SECONDS, NOISY_EVENTS, Profile, decide, MIXED, LOW
+from orchestra import Orchestra
 from engines import (
     INPUT_RATE, NEWS, RUNTIME_DIR, STYLES, VAD_SILENCE, Offline, new_vad, news_topic,
     weather_intent, weather_place, weather_report, weather_when,
@@ -111,14 +112,14 @@ REFUSE_LANG = re.compile(
     r"(?:廣東話|粵語|廣州話|台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|英文|英語|國語|普通話|中文|華語)"
 )
 ZH = re.compile(r"中文|國語|普通話|華語|\b(?:in|speak|use|switch to) (?:Mandarin|Chinese)\b", re.I)
-SWITCH_VERB = re.compile(r"用|講|說|轉|換|改|切|答|回|speak|switch|use", re.I)
+SWITCH_VERB = re.compile(r"用|講|說|轉|換|改|切|答|回|speak|switch|use|reply|answer|respond", re.I)
 TRAVEL = re.compile(r"旅遊|旅行|旅[行遊]景點|去哪[裡裏]玩|去邊度玩|\b(?:travel\w*|trip|vacation|holiday|destinations?)\b", re.I)
 MORE = re.compile(r"^(?:好(?:的|呀|啊)?|可以|要|想聽|想|講吧|請?繼續(?:說|講)?|再說一點|說來聽聽|"
                   r"有咩補充|講多啲|yes|sure|goon|tellmemore|more|continue|ok(?:ay)?)$", re.I)
 UPDATE = re.compile(r"(?:剛才|剛剛|之前|前面|那則|頭先|還有|更多|後續).{0,8}(?:新聞|消息|進展|補充|報導)|"
                     r"查到(?:了)?更多|有沒有(?:新|更多)消息|剛才.{0,5}查得怎麼樣|"
                     r"(?:新聞|消息).{0,6}(?:後續|進展|更新)|more news|any updates?|that story", re.I)
-EN = re.compile(r"英文|英語|\b(?:in|speak|use|switch to) English\b", re.I)
+EN = re.compile(r"英文|英語|\benglish\b", re.I)
 SEARCH = re.compile(r"上網|網路上|搜尋|幫我查|查一下|查一查|今日|今天.*(?:天氣|新聞|股價)|最新|"
                     r"\b(?:look up|search (?:for|the web)|latest|today's (?:news|weather)|current (?:price|weather))\b", re.I)
 COMPACT = re.compile(r"[\W_]+")
@@ -192,9 +193,9 @@ def wants_stop(text):
 
 
 def wants_media_stop(text):
-    """During a song or news clip, only these phrases may cut playback."""
+    """During a song or news clip, only a clear stop phrase cuts playback."""
     compact = COMPACT.sub("", text or "").lower()
-    return compact in {"請停止", "pleasestop"}
+    return compact in {"請停止", "停止", "停下", "暫停", "pleasestop", "stop"}
 
 
 def strip_latex(text):
@@ -268,6 +269,13 @@ def is_noise_input(text):
     return False
 
 
+def mostly_cjk(text):
+    """True when a reply is Chinese rather than the requested English."""
+    cjk = len(re.findall(r"[\u3400-\u9fff]", text or ""))
+    latin = len(re.findall(r"[A-Za-z]", text or ""))
+    return cjk >= 2 and cjk > latin
+
+
 def is_followup_only(text):
     compact = COMPACT.sub("", text or "")
     return bool(MORE.fullmatch(compact) or SHORT.fullmatch(compact))
@@ -325,6 +333,12 @@ def strip_language_request(text):
     if not text:
         return ""
     cleaned = text
+    cleaned = re.sub(
+        r"\b(?:please\s+)?(?:reply|answer|respond)\s+in\s+english\b",
+        " ",
+        cleaned,
+        flags=re.I,
+    )
     # Allow discourse +「再」before the switch verb:「那你再講回中文，然後請問…」
     cleaned = re.sub(
         r"(?:那你|那麼|那|請你|請|麻煩|可以)?"
@@ -421,7 +435,7 @@ def switch_only(text):
         r"用|講|說|轉|換|改|切|返|回|來|"
         r"廣東話|粵語|廣州話|中文|國語|普通話|華語|英文|英語|"
         r"台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|"
-        r"mandarin|english|cantonese|taiwanese|hokkien|minnan|min nan|speak|switch|use|吧|啊|呀|嗎|呢|了|喔|啦|好嗎|一下|"
+        r"mandarin|english|cantonese|taiwanese|hokkien|minnan|min nan|speak|switch|use|reply|answer|respond|please|in|吧|啊|呀|嗎|呢|了|喔|啦|好嗎|一下|"
         r"那|然後|接著|並且|而且|跟我|問一下|告訴我|請問",
         "", rest, flags=re.I)
     return not COMPACT.sub("", rest)
@@ -470,6 +484,7 @@ class Conversation:
         self.memory = memory or Memory()
         self.knowledge = knowledge if knowledge is not None else Knowledge()
         self.music = CommandAgent(RUNTIME_DIR / "music")
+        self.orchestra = Orchestra(self)
         self.offline_preface = ""
         self.fetch = None
         self.pending_offer = None
@@ -508,6 +523,8 @@ class Conversation:
         self.pending_history = []
         self.task = None
         self.epoch = 0
+        self.output_generation = 0
+        self.suppress_output = False
         self.output_pending = False
         self.output_finished = False
         self.last_endpoint = 0.
@@ -607,22 +624,38 @@ class Conversation:
             with contextlib.suppress(asyncio.CancelledError):
                 await self.research
         self.research = None
+        if self.fetch and not self.fetch.done():
+            self.fetch.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.fetch
+        self.fetch = None
+        self.pending_offer = None
         await self.interrupt()
 
-    async def interrupt(self):
+    async def interrupt(self, *, drain=True):
+        """Cancel the in-flight reply. drain=False keeps the utterance that just barged in.
+
+        Bump the output generation before and after cancellation so a sentence that
+        was already queued cannot speak on the new turn.
+        """
         was_playing = self.hold_floor or self.floor_hold
+        self.suppress_output = True
+        self.output_generation += 1
         self.epoch += 1
         self.hold_floor = False
         await self.show_floor(False)
         self.output_pending = self.output_finished = False
         self.pending_history = []
-        self._drain_vad()
+        if drain:
+            self._drain_vad()
         if self.task and not self.task.done():
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
         self.task = None
+        self.output_generation += 1
         await self.emit("clear", turn=self.epoch)
+        self.suppress_output = False
         if was_playing:
             await self.emit("download", phase="hide", percent=0, label="", kind="")
 
@@ -644,6 +677,8 @@ class Conversation:
             if self.state in ("ready", "standby"):
                 await self.idle()
                 await self.attention("paused" if self.sleeping else self.mode)
+        elif typ == "plan":
+            await self.orchestra.handle(data)
         elif typ == "ping" and type(data.get("id")) is int:
             await self.emit("pong", id=data["id"])
         elif typ == "mute" and isinstance(data.get("value"), bool):
@@ -667,6 +702,7 @@ class Conversation:
             await self.idle()
         elif typ == "unstable":
             await self.quiet_stop()
+            self.dropping = True
             self.active_until = time.monotonic() + WINDOW_SECONDS
             await self.emit("begin", turn=self.epoch, language=self.language)
             await self.say(self.voice, self.language, "unstable")
@@ -675,6 +711,8 @@ class Conversation:
                 self.output_finished = True
                 await self.emit("end_audio", turn=self.epoch)
             self.dropping = False
+        elif typ == "llm" and isinstance(data.get("value"), str):
+            await self._switch_llm(data["value"])
         elif typ == "text" and isinstance(data.get("text"), str):
             text = " ".join(data["text"].split())[:400]
             if text:
@@ -706,62 +744,89 @@ class Conversation:
         detected = self.vad.is_speech_detected()
         if detected and not self.in_speech:
             speaking = self.output_pending or (self.task and not self.task.done())
-            # News, jokes, and a song keep playing until an explicit stop.
-            # Anything else stops; only speak the short yield line once per cooldown window
-            # so speaker echo cannot chain「你好像有其他問題…」forever.
-            if speaking and not self.hold_floor and not self.yielded:
+            # Stop playback as soon as the user talks. Do not also speak「好」:
+            # that canned line was a second response to the same interruption.
+            # Keep the VAD buffer so the utterance that cut in is still answered.
+            if speaking and not self.hold_floor:
                 if self.output_pending:
                     self.active_until = time.monotonic() + WINDOW_SECONDS
-                await self.interrupt()
-                self.yielded = True
-                now = time.monotonic()
-                if now >= self.last_yield_at + YIELD_COOLDOWN:
-                    self.last_yield_at = now
-                    await self.say(self.voice, self.language, "yield")
-                self.echo_until = max(self.audio_until, time.monotonic()) + YIELD_ECHO_GUARD
-                self._drain_vad()
+                await self.interrupt(drain=False)
         self.in_speech = detected
         while not self.vad.empty():
             samples = self.vad.front.samples.copy()
             self.vad.pop()
-            if time.monotonic() < self.echo_until:
+            # A stop phrase said after「說停止」must not be discarded as speaker echo.
+            if time.monotonic() < self.echo_until and not (self.hold_floor and self.listen_stop):
                 continue
-            speaking = self.output_pending or (self.task and not self.task.done())
             if self.hold_floor:
                 if self.listen_stop and not (self.stop_check and not self.stop_check.done()):
                     self.stop_check = asyncio.create_task(self.consider_stop(samples))
                 continue
-            if speaking and self.yielded:
-                self.yielded = False
-            elif speaking:
-                await self.interrupt()
-                now = time.monotonic()
-                if now >= self.last_yield_at + YIELD_COOLDOWN:
-                    self.last_yield_at = now
-                    await self.say(self.voice, self.language, "yield")
-                self.echo_until = max(self.audio_until, time.monotonic()) + YIELD_ECHO_GUARD
-                self._drain_vad()
-                continue
-            else:
-                self.yielded = False
-                self.epoch += 1
-            self.last_endpoint = time.monotonic()
-            self.first_audio = False
-            self.first_answer = False
-            self.task = asyncio.create_task(self.turn(samples))
+            await self.begin_utterance(samples)
         if not detected and self.state == "ready" and not self.active() and self.mode != "direct":
             await self.idle()
             await self.attention(self.mode)
 
+    async def begin_utterance(self, samples):
+        """One completed utterance, one epoch, one task. Older work is cancelled first."""
+        if self.task and not self.task.done():
+            self.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.task
+        self.epoch += 1
+        self.output_pending = False
+        self.output_finished = False
+        self.yielded = False
+        self.last_endpoint = time.monotonic()
+        self.first_audio = False
+        self.first_answer = False
+        self.metrics = {"stage": "stt", "queue": 1 + self.orchestra.running}
+        self.task = asyncio.create_task(self.turn(samples))
+
+    async def _switch_llm(self, model_id):
+        """Speak one full line, then swap the local model without leaving old audio queued."""
+        from llm_switch import switch_model
+        await self.quiet_stop()
+        self.dropping = True
+        try:
+            await self.emit("begin", turn=self.epoch, language=self.language)
+            await self.say(self.voice, self.language, "switch_model")
+            if self.output_pending:
+                await self.play(bytes(round(self.speech.rate * AUDIO_TAIL_SECONDS) * 2))
+                self.output_finished = True
+                await self.emit("end_audio", turn=self.epoch)
+
+            async def emit(**payload):
+                if not self.closed:
+                    await self.emit("llm", **payload)
+
+            async def run():
+                try:
+                    await switch_model(model_id, emit)
+                finally:
+                    self.dropping = False
+
+            asyncio.create_task(run())
+        except Exception:
+            self.dropping = False
+            raise
+
     async def play(self, raw, *, answer=False, pace=False):
-        if not raw:
+        if not raw or self.suppress_output:
             return
+        generation = self.output_generation
         if not pace:
             self.audio_until = max(time.monotonic(), self.audio_until) + len(raw) / (2 * self.speech.rate)
         if not self.first_audio:
             self.first_audio = True
             LOG.info("endpoint→first audio %.0f ms", (time.monotonic() - self.last_endpoint) * 1000)
-            await self.perf(first_audio=millis(self.last_endpoint))
+            buffered = max(0, round((self.audio_until - time.monotonic()) * 1000))
+            await self.perf(
+                first_audio=millis(self.last_endpoint),
+                buffer=buffered,
+                stage="playback",
+                queue=1 + self.orchestra.running,
+            )
         if answer and not self.first_answer:
             self.first_answer = True
             LOG.info("endpoint→first answer %.0f ms", (time.monotonic() - self.last_endpoint) * 1000)
@@ -773,7 +838,7 @@ class Conversation:
         step = self.speech.rate * 2 if pace else 8192
         offset = 0
         while offset < len(raw):
-            if self.epoch != epoch:
+            if self.epoch != epoch or self.output_generation != generation or self.suppress_output:
                 return
             if pace and self.audio_until - time.monotonic() > 12:
                 await asyncio.sleep(self.audio_until - time.monotonic() - 12)
@@ -845,22 +910,12 @@ class Conversation:
         try:
             if not self.use_fillers:
                 return await future
-            opener_done = self.first_audio
-            while True:
-                opening = not opener_done
-                if self.bridged and not opening:
-                    break
-                deadline = self.last_endpoint + FILLER_SECONDS if opening else self.audio_until + .75
-                done, _ = await asyncio.wait((future,), timeout=max(0, deadline - time.monotonic()))
-                if done:
-                    break
-                if opening:
+            # One short opener only. A second「嗯／好」after it is what makes the reply feel cut in half.
+            if not self.first_audio:
+                try:
+                    return await asyncio.wait_for(asyncio.shield(future), timeout=max(0.05, FILLER_SECONDS))
+                except asyncio.TimeoutError:
                     await self.play(self.pick(voice, lang, f"filler:{style}").pcm)
-                    opener_done = True
-                else:
-                    await self.play(self.pick(voice, lang, "bridge").pcm)
-                    self.bridged = True
-                    break
             return await future
         finally:
             if not future.done():
@@ -1125,6 +1180,10 @@ class Conversation:
             await self.stop_research()
         if self.extra or self.digest:
             self.news_waiting = True
+        plan_ack = await self.orchestra.start(text)
+        if plan_ack:
+            quick = plan_ack
+            kind = None
         if is_noise_input(text):
             quick = NOISE_REPLY[lang]
             kind = None
@@ -1173,15 +1232,6 @@ class Conversation:
                 place = ""
             if place:
                 kind = "weather"
-            elif weather_intent(text) and not re.search(r"新聞|音樂|笑話", text):
-                ask = {"zh": "你想查哪個城市的天氣呢？", "yue": "你想查邊個城市嘅天氣呀？",
-                       "nan": "你想查佗一个城市的天氣？", "en": "Which city should I check?"}[lang]
-                await self.emit("assistant", turn=self.epoch, text=ask)
-                await self.play(
-                    await asyncio.get_running_loop().run_in_executor(
-                        self.speech.tts_pool, self.speech.synth, ask, voice, speed, lang),
-                    answer=True)
-                return
         compact_answer = COMPACT.sub("", text)
         if MEDIA_STOP_ASK.search(text) and not self.hold_floor and not self.floor_hold:
             line = NOT_PLAYING[lang]
@@ -1359,18 +1409,15 @@ class Conversation:
                 line = await self.with_cues(queue.get(), voice, lang, style)
                 if line is None:
                     break
-                if self.answer_hold and not self.answered_held:
+                if self.answer_hold and not self.answered_held and not self.use_fillers:
                     self.answered_held = True
                     delay = self.last_endpoint + self.answer_hold - time.monotonic()
-                    if delay > .35 and not self.bridged and self.use_fillers:
-                        self.bridged = True
-                        await self.play(self.pick(voice, lang, "bridge").pcm)
-                        delay = self.last_endpoint + self.answer_hold - time.monotonic()
                     if delay > 0:
                         await asyncio.sleep(delay)
                 started = time.monotonic()
-                work = loop.run_in_executor(self.speech.tts_pool, self.speech.synth, line, voice, speed, lang)
-                raw = await self.with_cues(work, voice, lang, style)
+                # Synthesize immediately so the answer can queue behind the opener instead of after a gap.
+                raw = await loop.run_in_executor(
+                    self.speech.tts_pool, self.speech.synth, line, voice, speed, lang)
                 if raw and not self.first_answer:
                     await self.perf(tts=millis(started))
                 await self.play(raw, answer=True)
@@ -1378,11 +1425,19 @@ class Conversation:
         # The producer and audio worker run concurrently. Failure or barge-in
         # cancels both the token stream and any queued speech.
         user = {"role": "user", "content": text}
+        if lang == "en":
+            user["content"] = (
+                "Reply in spoken English only. Do not use any Chinese characters. "
+                f"The user said: {text}"
+            )
+        epoch = self.epoch
+
         async def generate():
             if quick:
                 yield quick
                 return
             start = time.monotonic()
+            await self.perf(stage="llm", queue=1 + self.orchestra.running)
             recall = None
             if kind != "news":
                 recall = {"name": self.memory.get("name"), "turns": self.memory.recall(focus)}
@@ -1390,16 +1445,48 @@ class Conversation:
             first = True
             # Only inject the previous question for explicit follow-ups like「然後呢」.
             prior = previous if short and previous and previous != text else ""
-            async for token in self.brain.stream(
-                [user], lang, results, style=style, kind=kind,
-                today=time.strftime("%Y-%m-%d"), memory=recall, previous=prior,
-                offline_preface=self.offline_preface,
-            ):
+            if lang == "en" and recall and recall.get("turns"):
+                recall["turns"] = [turn for turn in recall["turns"] if not mostly_cjk(turn.get("reply", ""))]
+
+            async def read_stream():
+                async for token in self.brain.stream(
+                    [user], lang, results, style=style, kind=kind,
+                    today=time.strftime("%Y-%m-%d"), memory=recall, previous=prior,
+                    offline_preface=self.offline_preface,
+                ):
+                    yield token
+
+            source = read_stream()
+            if lang == "en" and not quick:
+                preview = ""
+                async for token in source:
+                    preview += token.replace("\ufffd", "")
+                    if re.search(r"[.!?。！？]", preview) or len(preview) >= 48:
+                        break
+                if mostly_cjk(preview):
+                    user["content"] = (
+                        "Answer in English only. No Chinese characters. The user said: " + text
+                    )
+                    source = read_stream()
+                    preview = ""
+                if preview:
+                    if first:
+                        first = False
+                        await self.perf(llm=millis(start), ttft=millis(start), stage="llm")
+                    yield preview
+            async for token in source:
+                if self.epoch != epoch:
+                    return
                 if first:
                     first = False
-                    await self.perf(llm=millis(start))
+                    await self.perf(llm=millis(start), ttft=millis(start), stage="llm")
                 # Keep only well-formed Unicode; drop replacement chars from torn multibyte tokens.
                 yield token.replace("\ufffd", "")
+            usage = getattr(self.brain, "last_usage", None) or {}
+            tokens = int(usage.get("completion_tokens") or 0)
+            elapsed = max(time.monotonic() - start, 0.001)
+            if tokens:
+                await self.perf(llm_tokens=tokens, llm_tps=round(tokens / elapsed, 1), llm_total=round(elapsed * 1000))
             self.offline_preface = ""
 
         answer = ""
@@ -1412,6 +1499,8 @@ class Conversation:
             group.create_task(speak())
             pending = ""
             async for token in generate():
+                if self.epoch != epoch:
+                    break
                 pending += token
                 # Do not split until we have a complete UTF-8 / CJK-safe buffer end.
                 if pending.endswith("\ufffd"):

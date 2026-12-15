@@ -60,6 +60,22 @@ async def status(request):
     return web.json_response({"ready": ready}, status=200 if ready else 503)
 
 
+async def llm_status(request):
+    from llm_switch import snapshot
+    return web.json_response(snapshot())
+
+
+async def llm_select(request):
+    from llm_switch import switch_model
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    model_id = body.get("id") if isinstance(body, dict) else ""
+    asyncio.create_task(switch_model(str(model_id or "")))
+    return web.json_response({"ok": True})
+
+
 async def offline_audio(request):
     pack = RUNTIME_DIR / "offline-pack.json"
     if not pack.is_file():
@@ -142,7 +158,17 @@ async def setup(app):
     try:
         await asyncio.to_thread(speech.warm)
         async with aiohttp.ClientSession() as http:
-            app[RUNTIME] = {"speech": speech, "brain": Brain(http), "active": False, "connecting": 0}
+            brain = Brain(http)
+            app[RUNTIME] = {"speech": speech, "brain": brain, "active": False, "connecting": 0}
+
+            async def warm_network():
+                # First live lookup after boot often times out while DNS and SearXNG wake up.
+                try:
+                    await brain.lookup("news", "今天新聞", "zh")
+                except Exception as exc:
+                    logging.info("Network warm-up did not finish (%s)", type(exc).__name__)
+
+            app[RUNTIME]["warm"] = asyncio.create_task(warm_network())
             yield
     finally:
         speech.close()
@@ -153,6 +179,8 @@ def create_app(code=""):
     app[CONFIG] = code or ""
     app.cleanup_ctx.append(setup)
     app.router.add_get("/api/health", status)
+    app.router.add_get("/api/llm", llm_status)
+    app.router.add_post("/api/llm", llm_select)
     app.router.add_get("/offline-pack.json", offline_audio)
     app.router.add_get("/voice", socket)
     for route, file in [

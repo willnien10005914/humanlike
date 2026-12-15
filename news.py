@@ -125,13 +125,27 @@ class News:
         cached = self.cache.get(url)
         if cached and time.monotonic() - cached[0] < 180:
             return cached[1]
-        async with self.http.get(url, timeout=aiohttp.ClientTimeout(total=5)) as response:
-            response.raise_for_status()
-            body = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                body.extend(chunk)
-                if len(body) > 2_000_000:
-                    raise ValueError("Oversize RSS")
+        timeout = aiohttp.ClientTimeout(total=8, sock_connect=4)
+        last = None
+        for attempt in range(2):
+            try:
+                async with self.http.get(url, timeout=timeout) as response:
+                    response.raise_for_status()
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(65536):
+                        body.extend(chunk)
+                        if len(body) > 2_000_000:
+                            raise ValueError("Oversize RSS")
+                break
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                last = exc
+                body = None
+                if attempt == 0:
+                    await asyncio.sleep(0.25)
+                    continue
+                raise
+        if body is None:
+            raise last or aiohttp.ClientError("empty feed")
         try:
             items = await asyncio.to_thread(extract, bytes(body))
         except (ParseError, DefusedXmlException) as exc:

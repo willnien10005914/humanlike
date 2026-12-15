@@ -197,7 +197,12 @@ class MusicAgent:
     def _search(self, query):
         completed = _run([
             _tool("yt-dlp"), "--flat-playlist", "--no-warnings", "-J", f"ytsearch6:{query[:120]}",
-        ], 25)
+        ], 40)
+        if not completed:
+            # First search after boot often dies while yt-dlp warms its player cache.
+            completed = _run([
+                _tool("yt-dlp"), "--flat-playlist", "--no-warnings", "-J", f"ytsearch6:{query[:120]}",
+            ], 40)
         if not completed:
             return None
         try:
