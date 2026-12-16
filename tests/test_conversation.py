@@ -11,13 +11,14 @@ import numpy as np
 import attention
 from conversation import (
     NAMED_CHATTER, clock_reply,
-    Conversation, DATE_ASK, addressed_text, calendar_reply, confirmed_weather_place, correct_homophones,
-    is_affirmation,
+    Conversation, DATE_ASK, addressed_text, agrees_to_play, calendar_reply, confirmed_weather_place,
+    correct_homophones, is_affirmation,
     looks_like_mandarin, mostly_cjk, polish, requested_language,
     split_phrase, strip_language_request, switch_only, switch_question, wants_media_stop, wants_stop,
 )
 from engines import FILLERS, PROMPTS, STOCK, VOICES, WHY_MOVE, Clip, Offline, Recognized, Voice, news_topic, stock_query
 from knowledge import Knowledge
+from music import MusicAgent
 from memory import Memory, friend_name, introduction
 
 
@@ -145,6 +146,38 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.say("王太太，門口有客人。")
         self.assertEqual(self.session.state, "standby")
         self.assertFalse(self.wire.of("user"))
+
+    async def test_first_wake_accepts_a_clipped_name_once(self):
+        await self.say("同學，你是誰")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "你是誰")
+        self.assertTrue(self.session.woken_once)
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.session.active_until = 0
+        await self.say("同學，再問一次")
+        self.assertEqual(self.session.state, "standby")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "你是誰")
+
+    async def test_end_call_wipes_the_saved_memory(self):
+        self.session.memory.set("name", "小明")
+        self.session.memory.save("我喜歡吃火鍋。", "記住了。")
+        self.session.history = [{"role": "user", "content": "舊問題"}]
+        self.session.woken_once = True
+        await self.session.control({"type": "end"})
+        self.assertEqual(self.session.history, [])
+        self.assertFalse(self.session.woken_once)
+        self.assertFalse(self.session.memory.get("name"))
+        self.assertEqual(self.session.memory.recent(), [])
+        self.assertTrue(self.wire.of("forgotten"))
+        self.assertTrue(self.wire.of("clear"))
+
+    async def test_fillers_start_on_and_the_switch_is_applied(self):
+        self.assertTrue(self.session.use_fillers)
+        await self.session.control({"type": "settings", "fillers": False})
+        self.assertFalse(self.session.use_fillers)
+        self.assertFalse(self.wire.of("applied")[-1]["fillers"])
+        await self.session.control({"type": "settings", "fillers": True})
+        self.assertTrue(self.session.use_fillers)
+        self.assertTrue(self.wire.of("applied")[-1]["fillers"])
 
     async def test_voice_language_search_and_unique_turn_ids(self):
         await self.session.control({"type": "voice", "value": "male"})
@@ -419,6 +452,15 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_affirmation("Yeah, yes."))
         self.assertTrue(is_affirmation("對的"))
         self.assertFalse(is_affirmation("今天天氣如何"))
+        self.assertTrue(agrees_to_play("ok"))
+        self.assertTrue(agrees_to_play("嗯，ok"))
+        self.assertTrue(agrees_to_play("歐克"))
+        self.assertTrue(agrees_to_play("請播"))
+        self.assertTrue(agrees_to_play("好，請播"))
+        self.assertTrue(agrees_to_play("請播這首"))
+        self.assertTrue(agrees_to_play("請播音樂"))
+        self.assertFalse(agrees_to_play("播放七里香"))
+        self.assertFalse(agrees_to_play("播 blackpink"))
         self.assertEqual(
             confirmed_weather_place("Did you mean to ask about the weather in Taipei?"),
             "Taipei",
@@ -780,6 +822,10 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(addressed_text("小光同學，幫我查一下台北天氣。"), (True, "幫我查一下台北天氣。"))
         self.assertEqual(addressed_text("小安，幫我查一下台北天氣。"), (False, "小安，幫我查一下台北天氣。"))
         self.assertEqual(addressed_text("他說小廣同學，你覺得呢"), (False, "他說小廣同學，你覺得呢"))
+        self.assertEqual(addressed_text("嗯，小廣同學，你好"), (True, "你好"))
+        self.assertEqual(addressed_text("同學，今天天氣", first=True), (True, "今天天氣"))
+        self.assertEqual(addressed_text("同學，今天天氣"), (False, "同學，今天天氣"))
+        self.assertEqual(addressed_text("嗯同學，你好", first=True), (True, "你好"))
         # Talking to family nearby is an aside, not addressed to 小廣同學.
         self.assertTrue(NAMED_CHATTER.match("媽，我等一下就下去吃飯。"))
         self.assertTrue(NAMED_CHATTER.match("爸，你先吃。"))
@@ -817,12 +863,38 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(DATE_ASK.search("那你知道今天是幾月幾號嗎？"))
         self.assertRegex(calendar_reply("今天是星期幾？", "zh"), r"星期")
         self.assertRegex(calendar_reply("今天是幾月幾號？", "zh"), r"\d+月\d+號")
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        fixed = datetime(2026, 12, 16, 12, tzinfo=ZoneInfo("Asia/Taipei"))
+        with patch("conversation._taipei_now", return_value=fixed):
+            self.assertEqual(calendar_reply("今天星期幾", "zh"), "今天是星期三。")
+            self.assertEqual(calendar_reply("明天是星期幾", "zh"), "明天是星期四。")
+            self.assertEqual(calendar_reply("後天星期幾", "zh"), "後天是星期五。")
+            self.assertEqual(calendar_reply("大後天星期幾", "zh"), "大後天是星期六。")
+            self.assertEqual(calendar_reply("明天幾號", "zh"), "明天是12月17號。")
+            self.assertEqual(calendar_reply("後天幾月幾號", "zh"), "後天是12月18號。")
+            self.assertEqual(calendar_reply("what day is tomorrow", "en"), "Tomorrow is Thursday.")
         self.assertEqual(
             strip_language_request("那你再講回中文，然後請問今天是星期幾？"),
             "今天是星期幾",
         )
         self.assertFalse(switch_only("那你再講回中文，然後請問今天是星期幾？"))
         self.assertEqual(requested_language("那你再講回中文，然後請問今天是星期幾？"), "zh")
+
+    async def test_halt_still_answers_the_weekday_without_another_wake(self):
+        await self.say("小廣同學")
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        await self.session.control({"type": "halt"})
+        self.assertEqual(self.session.state, "ready")
+        self.b.accepted = False
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        fixed = datetime(2026, 12, 16, 12, tzinfo=ZoneInfo("Asia/Taipei"))
+        with patch("conversation._taipei_now", return_value=fixed):
+            await self.say("今天星期幾")
+        self.assertNotEqual(self.session.state, "standby")
+        self.assertIn("星期三", self.wire.of("assistant")[-1]["text"])
+        self.assertNotIn("今天是星期四", self.wire.of("assistant")[-1]["text"])
 
     async def test_switch_then_weekday_answers_remainder(self):
         with patch("conversation.calendar_reply", return_value="今天是星期一。"):
@@ -934,6 +1006,115 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(item["text"].startswith("news_ready") for item in self.wire.of("assistant")))
         self.assertFalse(self.b.streamed)
 
+    async def test_a_missed_song_is_picked_from_the_catalog(self):
+        self.knowledge.replace_category("music", [{
+            "title": "NEON",
+            "body": "NEON，演唱：A2O LITE",
+            "source": "https://www.youtube.com/watch?v=KGK2KZOFAPE",
+            "payload": {
+                "artist": "A2O LITE",
+                "query": "A2O LITE NEON official audio",
+                "video_id": "KGK2KZOFAPE",
+                "genre": "kpop",
+            },
+        }])
+
+        class Stub:
+            def interpret(self, text):
+                if "沒有" in text:
+                    return {"skill": "title", "query": "沒有這首歌"}
+                return None
+
+            def cached(self, _query):
+                return None
+
+            def choose(self):
+                return None
+
+            def find_title(self, query, on_progress=None):
+                return None
+
+            def find_known(self, picks, on_progress=None):
+                return {"title": picks[0]["title"], "file": "x.wav", "genre": "kpop"}
+
+            def render(self, _track, start=0, seconds=300):
+                return b"\x01\x02" * 20
+
+        self.session.music = Stub()
+        await self.say("小廣同學，播放沒有這首歌")
+        await self.session.fetch
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        texts = [item["text"] for item in self.wire.of("assistant")]
+        self.assertTrue(any(item.startswith("music_library") for item in texts))
+        self.assertTrue(any(item.startswith("music_ready") for item in texts))
+        await self.say("好")
+        self.assertIn("NEON", self.wire.of("assistant")[-1]["text"])
+
+    async def test_christmas_is_searched_instead_of_cached_kpop(self):
+        class Stub(MusicAgent):
+            def __init__(self):
+                super().__init__(Path(tempfile.mkdtemp()))
+                self.titles = []
+                self.known = []
+
+            def cached(self, _query):
+                return None
+
+            def choose_kpop(self):
+                return {"title": "NEON", "file": "n.wav", "genre": "kpop"}
+
+            def find_title(self, query, on_progress=None, genre=""):
+                self.titles.append(query)
+                return {"title": "Last Christmas", "file": "c.wav", "genre": "request"}
+
+            def find_known(self, picks, on_progress=None):
+                self.known.append(picks)
+                return {"title": "NEON", "file": "n.wav", "genre": "kpop"}
+
+            def render(self, _track, start=0, seconds=300):
+                return b"\x01\x02" * 20
+
+        stub = Stub()
+        self.session.music = stub
+        await self.say("小廣同學，放一首 Christmas")
+        await self.session.fetch
+        self.assertEqual(stub.titles, ["christmas songs official audio"])
+        self.assertEqual(stub.known, [])
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        await self.say("好")
+        self.assertIn("Last Christmas", self.wire.of("assistant")[-1]["text"])
+
+    async def test_please_play_starts_the_song_just_found(self):
+        class Stub:
+            def interpret(self, text):
+                if "七里香" in text:
+                    return {"skill": "title", "query": "七里香"}
+                return {"skill": "saved"}
+
+            def cached(self, _query):
+                return None
+
+            def choose_kpop(self):
+                raise AssertionError("the offered song should play")
+
+            def find_title(self, query, on_progress=None):
+                return {"title": query, "file": "y.wav"}
+
+            def render(self, _track, start=0, seconds=300):
+                return b"\x01\x02" * 20
+
+        self.session.music = Stub()
+        self.session.armed = {"track": {"title": "NEON", "file": "x.wav"}, "hold": False}
+        await self.say("小廣同學，請播")
+        self.assertIn("NEON", self.wire.of("assistant")[-1]["text"])
+        self.assertIsNone(self.session.armed)
+        self.assertIsNone(self.session.fetch)
+        self.session.armed = {"track": {"title": "NEON", "file": "x.wav"}, "hold": False}
+        await self.say("小廣同學，播放七里香")
+        self.assertTrue(any(item["text"].startswith("music_fetch") for item in self.wire.of("assistant")))
+        self.assertIsNotNone(self.session.fetch)
+        await self.session.fetch
+
     async def test_jokes_change_and_a_ready_song_is_mentioned_first(self):
         self.b.streamed = False
         seen = set()
@@ -980,6 +1161,15 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.s.text = "小廣同學，你是誰"
         self.session.vad = Bucket()
         self.session.latest_question = "上一題"
+        self.session.history = [{"role": "user", "content": "舊問題"}, {"role": "assistant", "content": "舊回答"}]
+        self.session.audio_until = 10_000
+        self.session.armed = {"track": {"title": "NEON", "file": "x.wav"}, "hold": False}
+        recycled = []
+        self.session.speech.recycle_workers = lambda: recycled.append(True)
+        leftover = asyncio.create_task(asyncio.sleep(30))
+        self.session.research = leftover
+        background = asyncio.create_task(asyncio.sleep(30))
+        self.session.orchestra._jobs.add(background)
         self.session.task = asyncio.create_task(self.session.turn(np.zeros(512, dtype=np.float32)))
         await asyncio.wait_for(self.b.started.wait(), 1)
         await self.session.control({"type": "halt"})
@@ -988,6 +1178,12 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.session.vad.empty())
         self.assertIsNone(self.session.task)
         self.assertEqual(self.session.latest_question, "")
+        self.assertEqual(self.session.history, [])
+        self.assertIsNone(self.session.armed)
+        self.assertEqual(self.session.audio_until, 0)
+        self.assertTrue(leftover.cancelled() or leftover.done())
+        self.assertTrue(background.cancelled() or background.done())
+        self.assertEqual(recycled, [True])
         self.assertFalse(self.session.dropping)
         self.assertEqual(self.session.state, "ready")
         self.assertTrue(self.wire.of("clear"))
@@ -1000,6 +1196,24 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(PROMPTS["zh"]["unstable"][0], "等一下，連線不穩，稍等我一下。")
         self.assertTrue(any(item["text"].startswith("unstable") for item in self.wire.of("assistant")))
         self.assertTrue(self.wire.of("end_audio"))
+
+    async def test_watcher_sees_status_and_text_without_audio(self):
+        await self.session.emit("user", turn=1, text="今天星期幾")
+        await self.session.emit("assistant", turn=1, text="今天是星期三。")
+        await self.session.status("speaking")
+        other = Wire()
+        await self.session.add_watcher(other)
+        snap = other.of("watching")[0]
+        self.assertEqual(snap["state"], "speaking")
+        self.assertEqual([line["text"] for line in snap["lines"]], ["今天星期幾", "今天是星期三。"])
+        await self.session.emit("state", value="ready")
+        await self.session.play(b"\x00\x01" * 8)
+        self.assertEqual(other.of("state")[-1]["value"], "ready")
+        self.assertFalse(other.of("audio"))
+        self.assertIn(other, self.session.watchers)
+        await self.session.close()
+        self.assertEqual(other.of("watch_ended")[0]["type"], "watch_ended")
+        self.assertEqual(self.session.watchers, set())
 
     async def test_typed_question_is_answered(self):
         self.b.streamed = False

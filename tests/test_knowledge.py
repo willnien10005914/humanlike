@@ -179,6 +179,39 @@ class KnowledgeTests(unittest.TestCase):
         }], refreshed_at="2026-12-14T08:00:00")
         hit = self.store.offline_answer("有什麼流行歌", "zh", kind="music")
         self.assertIn("告白氣球", hit["quick"])
+        self.store.replace_category("music", [
+            {
+                "title": "NEON",
+                "body": "NEON，演唱：A2O LITE",
+                "source": "https://www.youtube.com/watch?v=KGK2KZOFAPE",
+                "payload": {
+                    "artist": "A2O LITE", "query": "A2O LITE NEON official audio",
+                    "video_id": "KGK2KZOFAPE", "genre": "kpop",
+                },
+            },
+            {
+                "title": "How You Like That",
+                "body": "How You Like That，演唱：BLACKPINK",
+                "payload": {"artist": "BLACKPINK", "query": "BLACKPINK How You Like That official audio", "genre": "kpop"},
+            },
+            {
+                "title": "Pink Venom",
+                "body": "Pink Venom，演唱：BLACKPINK",
+                "payload": {"artist": "BLACKPINK", "query": "BLACKPINK Pink Venom official audio", "video_id": "pink1", "genre": "kpop"},
+            },
+        ])
+        neon = self.store.music_picks("播 A20 NEON", limit=1)
+        self.assertEqual(neon[0]["title"], "NEON")
+        self.assertEqual(neon[0]["video_id"], "KGK2KZOFAPE")
+        pink = self.store.music_picks("blackpink", limit=3)
+        self.assertTrue(all(item["artist"] == "BLACKPINK" for item in pink))
+        self.assertEqual(pink[0]["video_id"], "pink1")
+        self.assertEqual(self.store.music_picks("christmas"), [])
+        self.assertEqual(self.store.music_picks("聖誕歌"), [])
+        self.assertEqual(self.store.music_picks("christmas songs official audio"), [])
+        spoken = self.store.music_speech("有哪些熱門的歌", "zh")
+        self.assertIn("NEON", spoken)
+        self.assertIn("BLACKPINK", spoken)
         self.assertIn("知識是到", hit["quick"])
         self.store.replace_category("weather", [{
             "title": "紐約天氣",

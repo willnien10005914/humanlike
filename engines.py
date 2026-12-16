@@ -144,6 +144,7 @@ PROMPTS = {
         "music_ready": ("揣著歌矣，這馬愛播無？",),
         "music_skip": ("好，按呢先毋免播。",),
         "music_miss": ("這擺揣無通播的歌。",),
+        "music_library": ("網路上揣無，我改對知識庫選一首。",),
         "news_fetch": ("我咧揣一段新聞，請等一下。",),
         "news_ready": ("這是一段快訊。",),
         "news_miss": ("這擺揣無通播的新聞。",),
@@ -167,6 +168,7 @@ PROMPTS = {
         "music_ready": ("搵到歌喇，而家播唔播？",),
         "music_skip": ("好，咁先唔播。",),
         "music_miss": ("今次搵唔到可以播嘅歌。",),
+        "music_library": ("網上搵唔到，我改由知識庫揀一首。",),
         "news_fetch": ("我搵緊一段新聞，等一陣。",),
         "news_ready": ("呢段係快訊。",),
         "news_miss": ("今次搵唔到可以播嘅新聞。",),
@@ -188,6 +190,7 @@ PROMPTS = {
         "music_ready": ("找到歌了，要現在播嗎？",),
         "music_skip": ("好，那先不播。",),
         "music_miss": ("這次沒找到可以播的歌。",),
+        "music_library": ("網路上沒找到，我改從知識庫選一首。",),
         "news_fetch": ("我找一段新聞下載中，請等一下。",),
         "news_ready": ("這是一段快訊。",),
         "news_miss": ("這次沒找到可以播的新聞。",),
@@ -231,6 +234,7 @@ PROMPTS = {
         "music_ready": ("I found a song. Should I play it?",),
         "music_skip": ("Okay, I won't play it.",),
         "music_miss": ("I couldn't find a song to play.",),
+        "music_library": ("I couldn't find that online, so I'll pick one from the library.",),
         "news_fetch": ("I'm downloading a news clip. Please wait.",),
         "news_ready": ("Here is a breaking news clip.",),
         "news_miss": ("I couldn't find a news clip.",),
@@ -443,9 +447,18 @@ class Speech:
                     picks = tuple(c for c, tags in rendered if letter in tags)
                     self.clips[voice, lang, f"filler:{style}"] = picks or tuple(c for c, _ in rendered)
 
+    def recycle_workers(self):
+        """Drop queued recognition and speech so a reset is not stuck behind old work."""
+        old = (self.asr_pool, self.tts_pool, self.speaker_pool)
+        self.asr_pool = ThreadPoolExecutor(1, thread_name_prefix="asr")
+        self.tts_pool = ThreadPoolExecutor(1, thread_name_prefix="tts")
+        self.speaker_pool = ThreadPoolExecutor(1, thread_name_prefix="speaker")
+        for pool in old:
+            pool.shutdown(wait=False, cancel_futures=True)
+
     def close(self):
         for pool in (self.asr_pool, self.tts_pool, self.speaker_pool):
-            pool.shutdown(cancel_futures=True)
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 NEWS = re.compile(r"新聞|頭條|快訊|時事|最新消息|有什麼消息|最近.{0,8}消息|台積電|\b(?:news|headlines?)\b", re.I)

@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import urllib.parse
 from datetime import datetime
@@ -79,11 +80,34 @@ NEWS_FEEDS = (
 )
 
 MUSIC_QUERIES = (
-    "華語流行歌 2024",
-    "K-pop hits",
-    "Billboard Hot 100",
-    "泰勒絲 熱門歌曲",
-    "周杰倫 經典歌",
+    "A2O LITE NEON official audio",
+    "BLACKPINK official audio",
+    "NewJeans official audio",
+    "aespa official audio",
+    "ILLIT Magnetic official audio",
+    "BTS Dynamite official audio",
+    "ROSÉ APT official audio",
+)
+# Titles the voice can still play when a live YouTube search misses. video_id is optional.
+SEED_MUSIC = (
+    {"title": "NEON", "artist": "A2O LITE", "query": "A2O LITE NEON official audio", "video_id": "KGK2KZOFAPE"},
+    {"title": "How You Like That", "artist": "BLACKPINK", "query": "BLACKPINK How You Like That official audio", "video_id": "mIuNiH2MAO8"},
+    {"title": "Pink Venom", "artist": "BLACKPINK", "query": "BLACKPINK Pink Venom official audio"},
+    {"title": "Shut Down", "artist": "BLACKPINK", "query": "BLACKPINK Shut Down official audio"},
+    {"title": "Kill This Love", "artist": "BLACKPINK", "query": "BLACKPINK Kill This Love official audio"},
+    {"title": "DDU-DU DDU-DU", "artist": "BLACKPINK", "query": "BLACKPINK DDU-DU DDU-DU official audio"},
+    {"title": "Lovesick Girls", "artist": "BLACKPINK", "query": "BLACKPINK Lovesick Girls official audio"},
+    {"title": "As If It's Your Last", "artist": "BLACKPINK", "query": "BLACKPINK As If It's Your Last official audio"},
+    {"title": "Whistle", "artist": "BLACKPINK", "query": "BLACKPINK Whistle official audio"},
+    {"title": "BOOMBAYAH", "artist": "BLACKPINK", "query": "BLACKPINK BOOMBAYAH official audio"},
+    {"title": "Playing With Fire", "artist": "BLACKPINK", "query": "BLACKPINK Playing With Fire official audio"},
+    {"title": "Dynamite", "artist": "BTS", "query": "BTS Dynamite official audio"},
+    {"title": "Butter", "artist": "BTS", "query": "BTS Butter official audio"},
+    {"title": "Supernova", "artist": "aespa", "query": "aespa Supernova official audio"},
+    {"title": "APT.", "artist": "ROSÉ", "query": "ROSÉ APT official audio"},
+    {"title": "Magnetic", "artist": "ILLIT", "query": "ILLIT Magnetic official audio"},
+    {"title": "Super Shy", "artist": "NewJeans", "query": "NewJeans Super Shy official audio"},
+    {"title": "How Sweet", "artist": "NewJeans", "query": "NewJeans How Sweet official audio"},
 )
 
 # (display name, zh.wikipedia title, en.wikipedia title)
@@ -337,16 +361,37 @@ async def refresh_feeds(http, store: Knowledge, stamp: str):
     return total
 
 
+def _music_row(title, artist, query, video_id="", source=""):
+    video_id = re.sub(r"[^A-Za-z0-9_-]", "", video_id or "")[:16]
+    return {
+        "title": title[:120],
+        "body": f"{title}，演唱：{artist}"[:420],
+        "place": "",
+        "lang": "zh",
+        "source": (source or (f"https://www.youtube.com/watch?v={video_id}" if video_id else "seed"))[:300],
+        "payload": {
+            "artist": artist,
+            "query": query,
+            "video_id": video_id,
+            "genre": "kpop",
+        },
+    }
+
+
 async def refresh_music(http, store: Knowledge, stamp: str):
-    """Cache popular track titles via yt-dlp flat search (text only, no audio download)."""
-    rows = []
-    seen = set()
+    """Cache popular K-pop titles via yt-dlp flat search. Audio is downloaded later, on play."""
+    seeds = [dict(item) for item in SEED_MUSIC]
+    extras = []
+    seen = {item["title"].casefold() for item in seeds}
     ytdlp = ROOT / ".venv" / "bin" / "yt-dlp"
-    cmd = str(ytdlp if ytdlp.is_file() else "yt-dlp")
+    cmd = [str(ytdlp if ytdlp.is_file() else "yt-dlp")]
+    node = shutil.which("node") or ("/usr/bin/node" if Path("/usr/bin/node").is_file() else "")
+    if node:
+        cmd += ["--js-runtimes", f"node:{node}"]
     for query in MUSIC_QUERIES:
         try:
             proc = await asyncio.create_subprocess_exec(
-                cmd, "--flat-playlist", "--skip-download", "-J", f"ytsearch8:{query}",
+                *cmd, "--flat-playlist", "--skip-download", "-J", f"ytsearch8:{query}",
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
@@ -356,44 +401,37 @@ async def refresh_music(http, store: Knowledge, stamp: str):
             data = json.loads(out.decode("utf-8", "replace") or "{}")
             for entry in data.get("entries") or []:
                 title = clean_html(str(entry.get("title") or ""))
-                if not title or title in seen:
+                video = re.sub(r"[^A-Za-z0-9_-]", "", str(entry.get("id") or ""))[:16]
+                if not title or not video:
                     continue
-                seen.add(title)
+                try:
+                    duration = float(entry.get("duration"))
+                except (TypeError, ValueError):
+                    duration = 0
+                if duration and not 45 <= duration <= 1800:
+                    continue
+                folded = title.casefold()
+                for seed in seeds:
+                    if seed.get("video_id"):
+                        continue
+                    if seed["title"].casefold() in folded and seed["artist"].split()[0].casefold() in folded:
+                        seed["video_id"] = video
+                if folded in seen:
+                    continue
+                seen.add(folded)
                 url = str(entry.get("url") or entry.get("webpage_url") or "")
                 if url and not url.startswith("http"):
-                    url = f"https://www.youtube.com/watch?v={url}"
+                    url = f"https://www.youtube.com/watch?v={video}"
                 artist = clean_html(str(entry.get("uploader") or entry.get("channel") or ""))
-                body = f"{title}" + (f"，演唱／頻道：{artist}" if artist else "")
-                rows.append({
-                    "title": convert(title, "zh-tw")[:120],
-                    "body": convert(body, "zh-tw")[:420],
-                    "place": "",
-                    "lang": "zh",
-                    "source": url[:300] or "youtube",
-                    "payload": {"query": query, "artist": artist},
-                })
-            LOG.info("music query %s -> %s", query, len(rows))
+                extras.append(_music_row(convert(title, "zh-tw"), artist or "K-pop", query, video, url))
+            LOG.info("music query %s -> %s", query, len(extras))
         except (asyncio.TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
             LOG.warning("music %s failed: %s", query, type(exc).__name__)
-    # Keep a small seed list so offline music answers still work if YouTube is blocked.
-    for title, artist in (
-        ("告白氣球", "周杰倫"),
-        ("Shape of You", "Ed Sheeran"),
-        ("Anti-Hero", "Taylor Swift"),
-        ("七里香", "周杰倫"),
-        ("Dynamite", "BTS"),
-        ("花海", "周杰倫"),
-        ("Blinding Lights", "The Weeknd"),
-        ("晴天", "周杰倫"),
-    ):
-        if title not in seen:
-            rows.append({
-                "title": title,
-                "body": f"{title}，演唱：{artist}",
-                "lang": "zh",
-                "source": "seed",
-                "payload": {"artist": artist},
-            })
+    rows = [
+        _music_row(item["title"], item["artist"], item["query"], item.get("video_id") or "")
+        for item in seeds
+    ]
+    rows.extend(extras)
     if rows:
         store.replace_category("music", rows[:40], refreshed_at=stamp)
     LOG.info("music -> %s", len(rows[:40]))

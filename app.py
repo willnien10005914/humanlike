@@ -56,8 +56,12 @@ def decode(message):
 
 
 async def status(request):
-    ready = await request.app[RUNTIME]["brain"].ready()
-    return web.json_response({"ready": ready}, status=200 if ready else 503)
+    runtime = request.app[RUNTIME]
+    ready = await runtime["brain"].ready()
+    return web.json_response(
+        {"ready": ready, "busy": bool(runtime.get("active"))},
+        status=200 if ready else 503,
+    )
 
 
 async def llm_status(request):
@@ -83,6 +87,42 @@ async def offline_audio(request):
     return web.FileResponse(pack)
 
 
+async def serve_watcher(ws, state):
+    """Read-only follower. Audio and commands from this socket never reach the call."""
+    if not state.get("active"):
+        await ws.send_json({"type": "watch_ended"})
+        await ws.close()
+        return
+    session = None
+    for _ in range(40):
+        session = state.get("session")
+        if session is not None and not session.closed:
+            break
+        if not state.get("active"):
+            await ws.send_json({"type": "watch_ended"})
+            await ws.close()
+            return
+        await asyncio.sleep(0.05)
+    session = state.get("session")
+    if session is None or session.closed:
+        await ws.send_json({"type": "watch_ended"})
+        await ws.close()
+        return
+    await session.add_watcher(ws)
+    try:
+        async for message in ws:
+            if message.type == aiohttp.WSMsgType.TEXT:
+                data = decode(message)
+                if data.get("type") == "ping" and type(data.get("id")) is int:
+                    await ws.send_json({"type": "pong", "id": data["id"]})
+            elif message.type in (
+                aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR,
+            ):
+                break
+    finally:
+        session.watchers.discard(ws)
+
+
 async def socket(request):
     state = request.app[RUNTIME]
     if state["connecting"] >= 6:
@@ -103,11 +143,11 @@ async def socket(request):
             return ws
     finally:
         state["connecting"] -= 1
-    if state["active"]:
-        await ws.send_json({"type": "error", "text": "另一個裝置正在通話，請先結束該通話。"})
-        await ws.close(code=1013)
+    if login.get("watch") or state["active"]:
+        await serve_watcher(ws, state)
         return ws
     state["active"] = True
+    state["session"] = None
     session = None
     try:
         if not await state["brain"].ready():
@@ -117,6 +157,7 @@ async def socket(request):
         voice = "male" if login.get("voice") == "male" else "female"
         memory = Memory(RUNTIME_DIR / "memory", login.get("memory"))
         session = Conversation(ws, state["speech"], state["brain"], voice, prefs=login, memory=memory)
+        state["session"] = session
         await session.emit(
             "started",
             rate=state["speech"].rate,
@@ -149,6 +190,7 @@ async def socket(request):
             if session:
                 await session.close()
         finally:
+            state["session"] = None
             state["active"] = False
     return ws
 

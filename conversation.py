@@ -36,7 +36,7 @@ JOKE_ASK = re.compile(
     re.I,
 )
 MUSIC_ASK = re.compile(
-    r"(?:流行歌|熱門歌|推薦歌|歌單|最近.*歌|有什麼歌|有哪些歌|有什麼音樂|有哪些音樂|"
+    r"(?:流行歌|熱門.{0,4}歌|推薦歌|歌單|最近.*歌|有什麼歌|有哪些歌|有什麼音樂|有哪些音樂|"
     r"可以播什麼|能播什麼|現在有什麼.{0,4}(?:音樂|歌))|"
     r"(?:pop|hit) songs?|music chart|what(?: songs?| music) (?:can|do) you (?:play|have)",
     re.I,
@@ -329,6 +329,27 @@ def is_affirmation(text):
     ))
 
 
+def agrees_to_play(text):
+    """Yes, ok, or「請播」after「要不要播」. A different song title is not agreement."""
+    compact = COMPACT.sub("", text or "")
+    compact = re.sub(r"^(?:呃|嗯|恩|啊|欸|那個)+", "", compact)
+    compact = re.sub(r"(?:啊|呀|吧|喔|哦|嗎|呢|了)+$", "", compact)
+    if not compact:
+        return False
+    if YES.fullmatch(compact) or is_affirmation(compact):
+        return True
+    if re.fullmatch(r"(?:歐克|噢克|喔克|歐了|行|好滴|嗯好|恩好)", compact):
+        return True
+    rest = re.sub(
+        r"^(?:好的?|好[呀啊喔哦]|要|可以|行|對的?|是的?|yes|yeah|yep|ok|okay|sure|歐克|噢克|喔克)+",
+        "",
+        compact,
+        flags=re.I,
+    )
+    rest = re.sub(r"^(?:請|幫我|麻煩|你|妳|現在|馬上|就|快點?)*", "", rest)
+    return bool(re.fullmatch(r"(?:播放|播|放|聽)(?:這首|那首|一下|音樂|歌曲|歌)?", rest))
+
+
 def is_confirmation_question(text):
     return bool(re.search(r"did you mean|do you mean|mean to ask|是不是|對不對|要不要|你是指|你是說", text or "", re.I))
 
@@ -375,25 +396,55 @@ _WEEKDAYS = {
 }
 
 
+_RELATIVE_DAY = (
+    (3, re.compile(r"大後天|大后天")),
+    (2, re.compile(r"後天|后天|day after tomorrow", re.I)),
+    (1, re.compile(r"明天|明日|聽日|tomorrow", re.I)),
+    (-2, re.compile(r"前天|前日|day before yesterday", re.I)),
+    (-1, re.compile(r"昨天|昨日|尋日|yesterday", re.I)),
+)
+_DAY_NAME = {
+    0: "今天", 1: "明天", 2: "後天", 3: "大後天", -1: "昨天", -2: "前天",
+}
+_DAY_NAME_EN = {
+    0: "Today", 1: "Tomorrow", 2: "The day after tomorrow", 3: "In three days",
+    -1: "Yesterday", -2: "The day before yesterday",
+}
+
+
+def _calendar_offset(text):
+    raw = text or ""
+    for offset, pattern in _RELATIVE_DAY:
+        if pattern.search(raw):
+            return offset
+    return 0
+
+
 def calendar_reply(text, lang="zh"):
     """Answer weekday / calendar-date questions from the system clock (Asia/Taipei)."""
-    now = _taipei_now()
+    from datetime import timedelta
+    offset = _calendar_offset(text)
+    now = _taipei_now() + timedelta(days=offset)
     weekday = _WEEKDAYS.get(lang, _WEEKDAYS["zh"])[now.weekday()]
     want_weekday = bool(re.search(r"星期幾|禮拜幾|星期几|禮拜几|what day|day of the week", text or "", re.I))
     want_date = bool(re.search(r"幾月幾號|几月几号|幾號|几号|什麼日子|什么日子|日期|what(?:'s| is) (?:the )?date", text or "", re.I))
     if lang == "en":
+        label = _DAY_NAME_EN[offset]
         if want_weekday and not want_date:
-            return f"Today is {weekday}."
+            return f"{label} is {weekday}."
         if want_date and not want_weekday:
-            return now.strftime("Today is %B %d.")
-        return f"Today is {weekday}, {now.strftime('%B %d')}."
+            return f"{label} is {now.strftime('%B')} {now.day}."
+        return f"{label} is {weekday}, {now.strftime('%B')} {now.day}."
+    label = _DAY_NAME[offset]
+    link = "係" if lang == "yue" else "是"
+    if lang == "nan" and offset == 0:
+        label = "今仔日"
     date_line = f"{now.month}月{now.day}號"
-    today = {"zh": "今天是", "yue": "今日係", "nan": "今仔日是"}[lang if lang in ("yue", "nan") else "zh"]
     if want_weekday and not want_date:
-        return f"{today}{weekday}。"
+        return f"{label}{link}{weekday}。"
     if want_date and not want_weekday:
-        return f"{today}{date_line}。"
-    return f"{today}{weekday}，{date_line}。"
+        return f"{label}{link}{date_line}。"
+    return f"{label}{link}{weekday}，{date_line}。"
 
 
 def strip_language_request(text):
@@ -548,9 +599,27 @@ async def _ack_switch_then_reply(session, text, voice, lang, style, speed):
         await session.reply(remainder, voice, lang, style, speed, fresh=True)
 
 
-def addressed_text(text):
-    match = WAKE.match(text)
-    return bool(match), text[match.end():].strip() if match else text
+_LEAD_FILLER = re.compile(
+    r"^(?:(?:呃|嗯|恩|啊|欸|诶|哦|喔|噢|唔|唉|哈)+[\s，,。.!！、:：？?]*)+"
+)
+# A clipped first wake: the microphone opened mid-word, so only the tail arrived.
+PARTIAL_WAKE = re.compile(
+    r"^(?:小[廣光]|曉[廣光]|[廣光]同[學鞋雪靴]|同[學鞋雪靴]|xiao[\s-]*guang)"
+    r"[\s，,。.!！、:：？?]*",
+    re.I,
+)
+
+
+def addressed_text(text, *, first=False):
+    """Wake phrase at the start. `first` also accepts a clipped name on a new call."""
+    raw = text or ""
+    softened = _LEAD_FILLER.sub("", raw.strip())
+    match = WAKE.match(softened)
+    if not match and first:
+        match = PARTIAL_WAKE.match(softened)
+    if not match:
+        return False, raw
+    return True, softened[match.end():].strip()
 
 
 # STT homophones heard in the 2026-12-16 voice test. Each fix is gated on
@@ -643,6 +712,8 @@ class Conversation:
         self.offering = False
         self.redownloaded = False
         self.closed = False
+        self.watchers = set()
+        self.lines = []
         self.sleeping = self.memory.get("paused") == "1"
         self.research = None
         self.extra = []
@@ -662,7 +733,8 @@ class Conversation:
         self.yielded = False
         self.last_yield_at = 0.
         self.echo_until = 0.
-        self.use_fillers = False
+        self.use_fillers = True
+        self.woken_once = False
         self.offered = False
         self.more_until = 0.
         self.audio_until = 0.
@@ -745,7 +817,40 @@ class Conversation:
         return False
 
     async def emit(self, typ, **data):
-        await self.socket.send_json({"type": typ, **data})
+        payload = {"type": typ, **data}
+        if typ == "clear":
+            self.lines.clear()
+        elif typ in ("user", "assistant") and data.get("text"):
+            self.lines.append({"type": typ, "text": data["text"], "turn": data.get("turn")})
+            del self.lines[:-40]
+        try:
+            await self.socket.send_json(payload)
+        finally:
+            if typ in {"state", "user", "assistant", "sources", "attention", "notice", "clear", "download"}:
+                await self._mirror(payload)
+
+    async def add_watcher(self, socket):
+        """Second device follows status and text only. It cannot steer this call."""
+        if self.closed:
+            with contextlib.suppress(Exception):
+                await socket.send_json({"type": "watch_ended"})
+            return
+        self.watchers.add(socket)
+        await socket.send_json({
+            "type": "watching",
+            "state": self.state or "standby",
+            "lines": [dict(line) for line in self.lines],
+        })
+
+    async def _mirror(self, payload):
+        dead = []
+        for socket in list(self.watchers):
+            try:
+                await socket.send_json(payload)
+            except Exception:
+                dead.append(socket)
+        for socket in dead:
+            self.watchers.discard(socket)
 
     async def status(self, value):
         if value != self.state:
@@ -782,6 +887,71 @@ class Conversation:
         while hasattr(vad, "empty") and hasattr(vad, "pop") and not vad.empty():
             vad.pop()
 
+    async def _cancel_jobs(self):
+        """Stop every in-flight turn, download, lookup and research task."""
+        jobs = []
+        if self.stop_check and not self.stop_check.done():
+            self.stop_check.cancel()
+            jobs.append(self.stop_check)
+        self.stop_check = None
+        if self.research and not self.research.done():
+            self.research.cancel()
+            jobs.append(self.research)
+        self.research = None
+        if self.fetch and not self.fetch.done():
+            self.fetch.cancel()
+            jobs.append(self.fetch)
+        self.fetch = None
+        if self.task and not self.task.done():
+            self.task.cancel()
+            jobs.append(self.task)
+        self.task = None
+        jobs.extend(self.orchestra.cancel())
+        for job in jobs:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await job
+
+    def _forget_turn_state(self):
+        """Drop unfinished questions so the next utterance is not answered as a follow-up."""
+        self.in_speech = False
+        self.yielded = False
+        self.pending_history = []
+        self.history.clear()
+        self.latest_question = ""
+        self.last_assistant = ""
+        self.confirmed_reply = ""
+        self.armed = None
+        self.pending_offer = None
+        self.offering = False
+        self.extra = []
+        self.digest = None
+        self.news_query = ""
+        self.news_waiting = False
+        self.offered = False
+        self.hold_floor = False
+        self.output_pending = self.output_finished = False
+        self.audio_until = 0.
+        self.echo_until = 0.
+        self.answer_hold = 0.
+        self._drain_vad()
+
+    async def release(self):
+        """Halt or end-call: free every running job, then be ready to hear a new utterance."""
+        self.dropping = True
+        self.suppress_output = True
+        self.output_generation += 1
+        self.epoch += 1
+        self._forget_turn_state()
+        await self._cancel_jobs()
+        recycle = getattr(self.speech, "recycle_workers", None)
+        if recycle:
+            recycle()
+        await self.show_floor(False)
+        self.output_generation += 1
+        await self.emit("clear", turn=self.epoch)
+        await self.emit("download", phase="hide", percent=0, label="", kind="")
+        self.suppress_output = False
+
     async def quiet_stop(self):
         """Stop the current reply and any thinking, and forget queued speech."""
         self.dropping = True
@@ -789,21 +959,9 @@ class Conversation:
         self.yielded = False
         self.pending_history = []
         self.latest_question = ""
-        self._drain_vad()
-        if self.stop_check and not self.stop_check.done():
-            self.stop_check.cancel()
-            self.stop_check = None
-        if self.research and not self.research.done():
-            self.research.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.research
-        self.research = None
-        if self.fetch and not self.fetch.done():
-            self.fetch.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.fetch
-        self.fetch = None
         self.pending_offer = None
+        self._drain_vad()
+        await self._cancel_jobs()
         await self.interrupt()
 
     async def interrupt(self, *, drain=True):
@@ -816,6 +974,7 @@ class Conversation:
         self.suppress_output = True
         self.output_generation += 1
         self.epoch += 1
+        self.audio_until = 0.
         self.hold_floor = False
         await self.show_floor(False)
         self.output_pending = self.output_finished = False
@@ -827,6 +986,20 @@ class Conversation:
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
         self.task = None
+        background = []
+        if self.research and not self.research.done():
+            self.research.cancel()
+            background.append(self.research)
+        self.research = None
+        if self.fetch and not self.fetch.done():
+            self.fetch.cancel()
+            background.append(self.fetch)
+        self.fetch = None
+        self.pending_offer = None
+        background.extend(self.orchestra.cancel())
+        for job in background:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await job
         self.output_generation += 1
         await self.emit("clear", turn=self.epoch)
         self.suppress_output = False
@@ -872,10 +1045,17 @@ class Conversation:
             else:
                 await self.idle()
         elif typ == "halt":
-            await self.quiet_stop()
+            await self.release()
             self.dropping = False
             self.active_until = time.monotonic() + WINDOW_SECONDS
             await self.idle()
+        elif typ == "end":
+            await self.release()
+            self.memory.wipe()
+            self.woken_once = False
+            self.sleeping = False
+            self.dropping = False
+            await self.emit("forgotten")
         elif typ == "unstable":
             await self.quiet_stop()
             self.dropping = True
@@ -1081,10 +1261,15 @@ class Conversation:
         self.news_waiting = False
         self.offered = False
 
+    async def cue_wait(self, voice, lang, style):
+        """One waiting sentence when 語助詞 is on. Off stays quiet until the answer."""
+        if self.use_fillers and not self.first_audio:
+            await self.play(self.pick(voice, lang, f"filler:{style}").pcm)
+
     async def with_cues(self, work, voice, lang, style):
         """Optionally play one short filler while real work is still pending.
 
-        Default is off. When on: at most one opener, then at most one bridge — never stack
+        Default is on. At most one opener, then the answer — never stack
         two「好／好的」back-to-back from a broken wait loop.
         """
         future = asyncio.ensure_future(work)
@@ -1135,6 +1320,12 @@ class Conversation:
             self.fetch.cancel()
         self.fetch = asyncio.create_task(self._background(plan, speak, kind))
 
+    def _music_picks(self, text):
+        picker = getattr(self.knowledge, "music_picks", None)
+        if not picker:
+            return []
+        return picker(text, limit=3) or []
+
     async def _background(self, plan, speak, kind):
         track = None
         searching, fetching = {
@@ -1148,14 +1339,28 @@ class Conversation:
             asyncio.run_coroutine_threadsafe(
                 self._download_ui("download", percent, f"{fetching} {int(percent)}%", kind), loop)
 
+        fallback = False
         for attempt in range(2):
             try:
                 if kind == "news":
                     track = await asyncio.to_thread(self.music.find_breaking, on_progress)
-                elif plan.get("skill") == "title":
+                elif plan.get("skill") == "title" and plan.get("query") != "kpop official audio":
+                    # The named song or genre (Christmas, a title) is searched as asked.
+                    # Only an actual miss may use a catalog row that matches this request.
                     track = await asyncio.to_thread(self.music.find_title, plan["query"], on_progress)
+                    fallback = False
+                    if not track:
+                        picks = self._music_picks(plan.get("query") or "")
+                        if picks and hasattr(self.music, "find_known"):
+                            track = await asyncio.to_thread(self.music.find_known, picks, on_progress)
+                            fallback = bool(track)
                 else:
-                    track = await asyncio.to_thread(self.music.find_popular, on_progress)
+                    picks = self._music_picks(plan.get("query") or "kpop")
+                    track = None
+                    if picks and hasattr(self.music, "find_known"):
+                        track = await asyncio.to_thread(self.music.find_known, picks, on_progress)
+                    if not track:
+                        track = await asyncio.to_thread(self.music.find_popular, on_progress)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1168,7 +1373,9 @@ class Conversation:
             return
         await self._download_ui("done" if track else "error", 100 if track else 0,
                                 "下載完成" if track else "下載沒有完成", kind)
-        self.pending_offer = {"kind": kind, "track": track, "lang": speak}
+        self.pending_offer = {
+            "kind": kind, "track": track, "lang": speak, "fallback": bool(fallback and track),
+        }
         await self.maybe_offer()
 
     async def _download_ui(self, phase, percent, label, kind):
@@ -1194,6 +1401,8 @@ class Conversation:
                 await self.play_media(offer["track"], offer["lang"], hold=True, label="news_ready")
             else:
                 self.arm(offer)
+                if offer.get("fallback"):
+                    await self.say(self.voice, offer["lang"], "music_library")
                 await self.say(self.voice, offer["lang"], "music_ready")
             if self.output_pending:
                 await self.play(bytes(round(self.speech.rate * AUDIO_TAIL_SECONDS) * 2))
@@ -1260,6 +1469,8 @@ class Conversation:
                 self.speech.tts_pool, self.speech.synth, line, voice, 1.0, offer["lang"])
             await self.play(spoken, answer=True)
             return
+        if offer.get("fallback"):
+            await self.say(voice, offer["lang"], "music_library")
         await self.say(voice, offer["lang"], "music_ready")
 
     async def play_media(self, track, lang, *, hold, label=None):
@@ -1337,7 +1548,11 @@ class Conversation:
             await self.say(voice, speak, "news_fetch")
             self.launch_fetch(plan, speak, "news")
             return
-        track = self.music.choose() if plan["skill"] == "saved" else self.music.cached(plan["query"])
+        if plan["skill"] == "saved":
+            picker = getattr(self.music, "choose_kpop", None)
+            track = picker() if picker else self.music.choose()
+        else:
+            track = self.music.cached(plan["query"])
         if track:
             await self.play_media(track, speak, hold=False)
             return
@@ -1437,12 +1652,15 @@ class Conversation:
             self.armed = None
             await self.say(voice, self.command_lang(text, lang), "music_skip")
             return
-        if self.armed and YES.fullmatch(compact_answer):
+        plan = self.music.interpret(text)
+        # 「找到歌了，要播嗎？」之後，ok / 請播 / 請播音樂都播剛才那首，不要再搜一次。
+        if self.armed and (agrees_to_play(text) or (plan and plan.get("skill") == "saved")):
             track, hold = self.armed_media()
             self.armed = None
             await self.play_media(track, self.command_lang(text, lang), hold=hold)
             return
-        elif (plan := self.music.interpret(text)):
+        if plan:
+            self.armed = None
             await self.perform_music(text, plan, voice, lang)
             return
         await self.remind_download(voice)
@@ -1506,8 +1724,13 @@ class Conversation:
                 "snippet": movie_line,
             }]
         if MUSIC_ASK.search(text):
-            library = [track for track in self.music.tracks() if track.get("genre") != "news"]
-            if library:
+            spoken = self.knowledge.music_speech(text, lang) if hasattr(self.knowledge, "music_speech") else ""
+            library = [] if spoken else [track for track in self.music.tracks() if track.get("genre") != "news"]
+            if spoken:
+                quick = spoken
+                results = [{"title": "知識庫歌曲", "url": "knowledge://music", "snippet": spoken}]
+                kind = None
+            elif library:
                 titles = "、".join(track["title"][:24] for track in library[:5])
                 more = "也可以直接說播 kpop、聖誕歌，或歌名。"
                 quick = {
@@ -1553,9 +1776,7 @@ class Conversation:
             place = place or weather_place(text)
             when = when or weather_when(text)
             await self.status("searching")
-            # When語助詞 is on, with_cues owns the wait audio — avoid a second「好／查一下」.
-            if not self.first_audio and not self.use_fillers:
-                await self.play(self.pick(voice, lang, "search").pcm)
+            await self.cue_wait(voice, lang, style)
             info = None
             try:
                 info = await self.with_cues(self.brain.weather(place, lang, when=when), voice, lang, style)
@@ -1583,11 +1804,7 @@ class Conversation:
                 await self.stop_research()
             await self.status("searching")
             lookup_started = time.monotonic()
-            if not self.use_fillers:
-                if kind == "news":
-                    await self.play(self.pick(voice, lang, "later").pcm)
-                elif not self.first_audio:
-                    await self.play(self.pick(voice, lang, "search").pcm)
+            await self.cue_wait(voice, lang, style)
             try:
                 results = await self.with_cues(self.brain.lookup(kind, query, lang), voice, lang, style)
             except Offline as exc:
@@ -1910,7 +2127,9 @@ class Conversation:
                 loop.run_in_executor(self.speech.speaker_pool, self.speech.voiceprint, samples),
             )
             await self.perf(asr=millis(started))
-            woke, text = addressed_text(recognition.text[:400])
+            woke, text = addressed_text(recognition.text[:400], first=not self.woken_once)
+            if woke:
+                self.woken_once = True
             text = correct_homophones(text)
             resumed = woke and self.sleeping
             if not woke and (self.sleeping or (self.mode == "wake" and not self.active())):
@@ -1953,7 +2172,8 @@ class Conversation:
                     previous = self.history[-1]["content"] if self.history else ""
                     intent = (DIRECT_REQUEST.match(text) or requested_language(text)
                               or WHO.search(text) or RECAP.search(text) or introduction(text) or NEWS.search(text)
-                              or TRAVEL.search(text) or self.news_query and MORE.fullmatch(COMPACT.sub("", text)))
+                              or TRAVEL.search(text) or DATE_ASK.search(text) or CLOCK_ASK.search(text)
+                              or self.news_query and MORE.fullmatch(COMPACT.sub("", text)))
                     if intent and (self.active() or self.mode == "semantic"):
                         verdict, reason = "addressed", "request"
                     else:
@@ -2022,14 +2242,18 @@ class Conversation:
             await self.emit("notice", text="小廣同學剛才沒能回覆，請再說一次。", kind="temporary")
 
     async def close(self):
-        if self.task and not self.task.done():
-            self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.task
+        if self.closed:
+            return
         self.closed = True
-        if self.fetch and not self.fetch.done():
-            self.fetch.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.fetch
-        await self.stop_research()
+        watchers = list(self.watchers)
+        self.watchers.clear()
+        for socket in watchers:
+            with contextlib.suppress(Exception):
+                await socket.send_json({"type": "watch_ended"})
+        self.suppress_output = True
+        self._forget_turn_state()
+        await self._cancel_jobs()
+        recycle = getattr(self.speech, "recycle_workers", None)
+        if recycle:
+            recycle()
         self.memory.close()

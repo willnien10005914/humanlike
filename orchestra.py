@@ -59,6 +59,17 @@ class Orchestra:
         self.store = store or PlanStore(RUNTIME_DIR / "plans.sqlite")
         self.running = 0
         self._inflight = set()
+        self._jobs = set()
+
+    def cancel(self):
+        """Drop every background research task so a reset can listen immediately."""
+        jobs = list(self._jobs)
+        for task in jobs:
+            task.cancel()
+        self._jobs.clear()
+        self._inflight.clear()
+        self.running = 0
+        return jobs
 
     def wants_plan(self, text):
         return bool(PLAN_ASK.search(text or "")) and not bool(re.search(r"天氣|播|音樂|笑話", text or ""))
@@ -83,7 +94,9 @@ class Orchestra:
         plan = self.store.create(title, text)
         self._inflight.add(key)
         self.running += 1
-        asyncio.create_task(self._research(plan["id"], text, key))
+        task = asyncio.create_task(self._research(plan["id"], text, key))
+        self._jobs.add(task)
+        task.add_done_callback(self._jobs.discard)
         return "我先請新聞、旅遊和科技三邊一起查，計畫好了再通知你。這段期間可以繼續聊別的。查完也不會自己訂票。"
 
     async def handle(self, data):

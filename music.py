@@ -41,6 +41,18 @@ GENRE_QUERY = (
     (re.compile(r"西洋|英文歌", re.I), "western pop hit official audio"),
     (re.compile(r"華語|中文歌|國語歌", re.I), "華語流行 官方音源"),
 )
+CATALOG_QUERIES = frozenset(query for _, query in GENRE_QUERY)
+ARTIST_QUERY = (
+    (re.compile(r"(?<![A-Za-z0-9])black\s*pink(?![A-Za-z0-9])", re.I), "BLACKPINK"),
+    (re.compile(
+        r"(?<![A-Za-z0-9])a\s*2\s*[o0](?:\s*lite)?(?![A-Za-z0-9])|(?<![A-Za-z0-9])neon(?![A-Za-z0-9])",
+        re.I,
+    ), "A2O LITE NEON"),
+)
+_ARTIST_FILLER = re.compile(
+    r"播放|點播|播|放|聽|play|音樂|歌曲|歌|的|一首|一個|一下|給我|lite|official|audio",
+    re.I,
+)
 POLITE = re.compile(
     r"^(?:那|那麼|請|幫我|可以|能不能|可不可以|我想|想要|想|來|給我|你|妳|麻煩)+"
 )
@@ -51,6 +63,48 @@ NEWS_PLAY = re.compile(
     r"^play(?:the)?(?:breaking)?news$",
     re.I,
 )
+
+
+def artist_request(text):
+    """Map A2O NEON / BLACKPINK onto a YouTube search, including a song title after the artist."""
+    for pattern, mapped in ARTIST_QUERY:
+        if not pattern.search(text or ""):
+            continue
+        rest = pattern.sub(" ", text)
+        rest = _ARTIST_FILLER.sub(" ", rest)
+        rest = re.sub(r"[\W_]+", " ", rest, flags=re.UNICODE).strip()
+        if mapped == "A2O LITE NEON" and rest and not re.fullmatch(r"neon", rest, re.I):
+            continue
+        if not rest or re.fullmatch(r"neon", rest, re.I):
+            return mapped
+        return f"{mapped} {rest}"[:60]
+    return ""
+
+
+def audio_query(query):
+    text = (query or "").strip()
+    if re.search(r"official|音源|\baudio\b", text, re.I):
+        return text[:140]
+    return f"{text} official audio"[:140]
+
+
+def _node():
+    found = shutil.which("node")
+    if found:
+        return found
+    for candidate in ("/usr/bin/node", "/usr/local/bin/node"):
+        if Path(candidate).is_file():
+            return candidate
+    return ""
+
+
+def _ytdlp(*args):
+    command = [_tool("yt-dlp")]
+    node = _node()
+    if node:
+        command += ["--js-runtimes", f"node:{node}"]
+    command += list(args)
+    return command
 
 
 def _tool(name):
@@ -118,6 +172,8 @@ class MusicAgent:
             return {"skill": "news"}
         if GENERIC.search(compact):
             return {"skill": "saved"}
+        if (artist := artist_request(stripped)):
+            return {"skill": "title", "query": artist}
         # Bare genre replies after「想聽哪種」:「kpop」「聖誕歌」.
         for pattern, mapped in GENRE_QUERY:
             if not pattern.search(stripped):
@@ -129,6 +185,7 @@ class MusicAgent:
                 rest,
                 flags=re.I,
             )
+            rest = re.sub(r"\b(?:song|songs|music)\b", " ", rest, flags=re.I)
             if not re.sub(r"[\W_]+", "", rest, flags=re.UNICODE):
                 return {"skill": "title", "query": mapped}
         match = NAMED.match(stripped)
@@ -143,6 +200,10 @@ class MusicAgent:
             return {"skill": "saved"}
         if len(query) < 2 or GENERIC_QUERY.fullmatch(re.sub(r"[\W_]+", "", query)):
             return {"skill": "saved"}
+        if re.fullmatch(r"(?:熱門|流行|韓|韓國)(?:的)?", query):
+            return {"skill": "title", "query": "kpop official audio"}
+        if (artist := artist_request(query)):
+            return {"skill": "title", "query": artist}
         for pattern, mapped in GENRE_QUERY:
             if pattern.search(query):
                 return {"skill": "title", "query": mapped}
@@ -186,6 +247,10 @@ class MusicAgent:
         found = [track for track in self.tracks() if track.get("genre") != "news"]
         return random.choice(found) if found else None
 
+    def choose_kpop(self):
+        found = [track for track in self.tracks() if track.get("genre") == "kpop"]
+        return random.choice(found) if found else None
+
     def cached(self, query):
         needle = query.casefold()
         for track in self.tracks():
@@ -195,14 +260,14 @@ class MusicAgent:
         return None
 
     def _search(self, query):
-        completed = _run([
-            _tool("yt-dlp"), "--flat-playlist", "--no-warnings", "-J", f"ytsearch6:{query[:120]}",
-        ], 40)
+        completed = _run(_ytdlp(
+            "--flat-playlist", "--no-warnings", "-J", f"ytsearch6:{query[:120]}",
+        ), 40)
         if not completed:
             # First search after boot often dies while yt-dlp warms its player cache.
-            completed = _run([
-                _tool("yt-dlp"), "--flat-playlist", "--no-warnings", "-J", f"ytsearch6:{query[:120]}",
-            ], 40)
+            completed = _run(_ytdlp(
+                "--flat-playlist", "--no-warnings", "-J", f"ytsearch6:{query[:120]}",
+            ), 40)
         if not completed:
             return None
         try:
@@ -212,11 +277,11 @@ class MusicAgent:
         return choose_entry(entries)
 
     def _download(self, video, on_progress):
-        command = [
-            _tool("yt-dlp"), "-f", "ba[acodec=opus]/251/250/249", "--no-playlist", "--newline",
+        command = _ytdlp(
+            "-f", "ba[acodec=opus]/251/250/249/ba", "--no-playlist", "--newline",
             "-o", str(self.directory / f"{video}.%(ext)s"),
             f"https://www.youtube.com/watch?v={video}",
-        ]
+        )
         try:
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         except OSError as exc:
@@ -274,11 +339,31 @@ class MusicAgent:
             self._write(data)
         return saved
 
-    def find_title(self, query, on_progress=None):
-        entry = self._search(f"{query} official audio")
+    def find_title(self, query, on_progress=None, genre=""):
+        entry = self._search(audio_query(query))
         if not entry:
             return None
-        return self._store(entry, "request", on_progress)
+        if not genre:
+            genre = "kpop" if re.search(r"kpop|blackpink|a2o|neon", query or "", re.I) else "request"
+        return self._store(entry, genre, on_progress)
+
+    def find_known(self, picks, on_progress=None):
+        """Play a knowledge-base song. A stored YouTube id is tried before a new search."""
+        for pick in list(picks or [])[:3]:
+            title = str(pick.get("title") or "song")[:120]
+            genre = pick.get("genre") or "kpop"
+            video = re.sub(r"[^A-Za-z0-9_-]", "", str(pick.get("video_id") or ""))[:16]
+            if video:
+                saved = self._store({"id": video, "title": title}, genre, on_progress)
+                if saved:
+                    return saved
+            query = str(pick.get("query") or f"{pick.get('artist') or ''} {title}").strip()
+            if not query:
+                continue
+            saved = self.find_title(query, on_progress, genre=genre)
+            if saved:
+                return saved
+        return None
 
     def find_breaking(self, on_progress=None):
         """One CNN, BBC, or podcast bulletin. The caller trims it to about a minute."""

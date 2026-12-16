@@ -145,6 +145,58 @@ def _payload(row):
     return data if isinstance(data, dict) else {}
 
 
+def _video_id(source):
+    match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", source or "")
+    return match.group(1)[:16] if match else ""
+
+
+def _music_score(row, text):
+    data = _payload(row)
+    title = str(row.get("title") or "")
+    artist = str(data.get("artist") or "")
+    blob = f"{artist} {title} {data.get('query') or ''}"
+    folded = text or ""
+    compact = re.sub(r"[\s_\-]+", "", folded.casefold())
+    score = 0
+    if "blackpink" in compact and "blackpink" in re.sub(r"[\s_\-]+", "", artist.casefold()):
+        score += 6
+    if re.search(r"a\s*2\s*[o0]", folded, re.I) or "a2o" in compact or "a20" in compact:
+        artist_compact = re.sub(r"[\s_\-]+", "", artist.casefold())
+        if "a2o" in artist_compact or "a20" in artist_compact:
+            score += 6
+    if re.search(r"(?<![A-Za-z0-9])neon(?![A-Za-z0-9])", folded, re.I) and "neon" in title.casefold():
+        score += 5
+    if re.search(r"k[\s\-]?pop|韓", folded, re.I) and (data.get("genre") == "kpop" or "kpop" in blob.casefold()):
+        score += 1
+    for word in re.findall(r"[A-Za-z][A-Za-z0-9']{2,}|[\u3400-\u9fff]{2,}", folded):
+        token = word.casefold()
+        if token in {"the", "official", "audio", "song", "songs", "music", "kpop", "pop"}:
+            continue
+        if token in blob.casefold():
+            score += 3
+    return score
+
+
+def _diverse_music(rows, limit):
+    picked = []
+    seen = set()
+    for row in rows:
+        artist = str(_payload(row).get("artist") or row.get("title") or "").casefold()
+        if artist in seen:
+            continue
+        seen.add(artist)
+        picked.append(row)
+        if len(picked) >= limit:
+            return picked
+    for row in rows:
+        if row in picked:
+            continue
+        picked.append(row)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
 def _movie_line(row, lang):
     speech = _payload(row).get("speech") or {}
     if isinstance(speech, dict) and speech.get(lang):
@@ -462,6 +514,80 @@ class Knowledge:
         parts = [part for part in parts if part and not _USELESS_MOVIE.search(part)]
         spoken = "".join(parts)
         return spoken or None
+
+    def music_rows(self):
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM docs WHERE category=? ORDER BY id", ("music",)
+        ).fetchall()]
+
+    def _music_pool(self, text):
+        rows = self.music_rows()
+        if not rows:
+            return []
+        scored = [(_music_score(row, text), row) for row in rows]
+        best = max(score for score, _ in scored)
+        if best <= 1:
+            # Christmas, J-pop, or another named genre must not be replaced by NEON / BLACKPINK.
+            if re.search(
+                r"christmas|xmas|聖誕|j[\s\-]?pop|日[文語]歌|西洋|英文歌|華語|中文歌|國語歌",
+                text or "",
+                re.I,
+            ):
+                return []
+            pool = [row for row in rows if _payload(row).get("genre") == "kpop"]
+            named = [
+                row for row in pool
+                if str(_payload(row).get("artist") or "").casefold()
+                in {"a2o lite", "blackpink", "bts", "aespa", "rosé", "rose", "illit", "newjeans"}
+            ]
+            return named or pool or rows
+        return [row for score, row in scored if score == best]
+
+    def music_picks(self, text, limit=3):
+        """Songs to try after a YouTube miss, preferring ones that already have a video id."""
+        pool = list(self._music_pool(text))
+        if not pool:
+            return []
+
+        def identified(row):
+            data = _payload(row)
+            return bool(data.get("video_id") or _video_id(row.get("source") or ""))
+
+        ready = [row for row in pool if identified(row)]
+        rest = [row for row in pool if row not in ready]
+        random.shuffle(ready)
+        random.shuffle(rest)
+        picks = []
+        for row in (ready + rest)[:limit]:
+            data = _payload(row)
+            title = row.get("title") or ""
+            artist = data.get("artist") or ""
+            picks.append({
+                "title": title,
+                "artist": artist,
+                "query": data.get("query") or f"{artist} {title}".strip(),
+                "video_id": str(data.get("video_id") or "") or _video_id(row.get("source") or ""),
+                "genre": data.get("genre") or "kpop",
+            })
+        return picks
+
+    def music_speech(self, text, lang="zh"):
+        """Spoken list of popular songs from the catalog."""
+        pool = self._music_pool(text)
+        if not pool:
+            return ""
+        parts = []
+        for row in _diverse_music(pool, 5):
+            artist = _payload(row).get("artist") or ""
+            title = row.get("title") or ""
+            parts.append(f"{title}（{artist}）" if artist else title)
+        joined = "、".join(parts)
+        return {
+            "zh": f"熱門的有：{joined}。跟我說播歌名，或播 BLACKPINK、播 A2O NEON，我就去 YouTube 找。",
+            "yue": f"熱門嘅有：{joined}。你講播歌名，或者播 BLACKPINK、播 A2O NEON，我就去 YouTube 搵。",
+            "nan": f"熱門的有：{joined}。你講播歌名，抑是播 BLACKPINK、播 A2O NEON，我就去 YouTube 揣。",
+            "en": f"Popular songs include: {joined}. Say a title, or play BLACKPINK, or play A2O NEON, and I'll get it from YouTube.",
+        }.get(lang, f"熱門的有：{joined}。")
 
     def speak_weather(self, hit, lang, place):
         data = self.weather_payload(hit)

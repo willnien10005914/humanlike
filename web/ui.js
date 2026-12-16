@@ -9,9 +9,9 @@ const ask = byId("ask"), askSend = byId("ask-send");
 const transcript = byId("transcript");
 const mode = byId("attention-mode"), tone = byId("style"), speed = byId("speed");
 try {
-  if (localStorage.getItem("humanlike-fillers") === "1") {
-    fillers.setAttribute("aria-pressed", "true");
-    fillers.textContent = "語助詞：開";
+  if (localStorage.getItem("humanlike-fillers") === "0") {
+    fillers.setAttribute("aria-pressed", "false");
+    fillers.textContent = "語助詞：關";
   }
 } catch { /* private mode */ }
 const labels = {
@@ -38,16 +38,52 @@ const attentionHints = {
 let call = null;
 let lastLine = null;
 
+function paintSession() {
+  const status = byId("call-status");
+  let mode = "idle";
+  let text = "未通話";
+  if (call?.ending) {
+    mode = "ending";
+    text = "結束通話中";
+  } else if (call?.watching) {
+    mode = "watch";
+    text = "旁聽中";
+  } else if (call && !call.startedOnce) {
+    mode = "live";
+    text = "連線中";
+  } else if (call?.startedOnce) {
+    mode = "live";
+    text = "通話中";
+  }
+  status.dataset.mode = mode;
+  status.textContent = text;
+}
+
+function showHeard(text) {
+  const el = byId("live-stt");
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  el.hidden = false;
+  el.textContent = text;
+}
+
 function state(name) {
   if (!Object.hasOwn(labels, name)) return;
   stage.dataset.state = name;
   byId("status").textContent = labels[name][0];
-  byId("hint").textContent = (name === "standby" || (name === "ready" && mode.value === "direct"))
-    ? attentionHints[call?.attention] || labels[name][1] : labels[name][1];
+  byId("hint").textContent = call?.watching
+    ? "另一台正在通話。這台只能看狀態和文字，不能說話或操作。對方結束通話後即可開始。"
+    : (name === "standby" || (name === "ready" && mode.value === "direct"))
+      ? attentionHints[call?.attention] || labels[name][1] : labels[name][1];
   // Keep live mic level during thinking so the orb/meter still prove the mic works.
   if (name === "offline" || name === "muted" || name === "connecting") {
     stage.style.setProperty("--level", ".05");
   }
+  if (name === "listening" && !byId("live-stt").textContent) showHeard("正在聽…");
+  paintSession();
 }
 
 function paintMicLevel(level) {
@@ -99,6 +135,9 @@ function language(c, data) {
     c.language = data.language;
     try { localStorage.setItem("humanlike-language", c.language); } catch { /* private mode */ }
   }
+  const names = {zh: "國語", en: "英文", yue: "廣東話", nan: "台語"};
+  byId("lang-chip").textContent = names[c.language] || "國語";
+  paintSession();
   byId("cantonese").hidden = c.language !== "yue";
   byId("taiwanese").hidden = c.language !== "nan";
   const locked = c.language === "yue" || c.language === "nan";
@@ -218,11 +257,18 @@ function repeatOffline(c) {
 function retry(c) {
   clearTimeout(c.connectionTimer);
   clearInterval(c.heartbeat);
+  c.heartbeat = 0;
   clearTimeout(c.retryTimer);
   const old = c.ws;
   c.ws = null;
   if (old && old.readyState < WebSocket.CLOSING) old.close();
   if (call !== c) return;
+  if (c.watching) {
+    if (c.watchEnded) return;
+    const delay = Math.min(8000, 1000 * (2 ** c.retries++));
+    c.retryTimer = setTimeout(() => { if (call === c && c.watching && !c.watchEnded) connect(c); }, delay);
+    return;
+  }
   if (!c.startedOnce) {
     stop(c, "連不到 Jetson。請確認 Pinggy 網址仍然有效。");
     return;
@@ -249,7 +295,7 @@ function connect(c) {
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
     if (call === c && c.ws === ws) send(c, {
-      type: "start", memory: c.memory, ...settings(), language: c.language,
+      type: "start", watch: !!c.watching, memory: c.memory, ...settings(), language: c.language,
       muted: c.hasMic ? !!c.muted : true,
     });
   };
@@ -258,6 +304,10 @@ function connect(c) {
   };
   ws.onclose = () => {
     if (call !== c || c.ws !== ws) return;
+    if (c.watching) {
+      if (!c.watchEnded) retry(c);
+      return;
+    }
     if (clipQueued(c)) {
       c.ws = null;
       c.resumeAfterClip = true;
@@ -291,14 +341,16 @@ function heartbeat(c) {
   const now = performance.now();
   // A song or news clip fills the tunnel. Don't call that delay an outage.
   if (now - c.lastPong > (clipQueued(c) ? 90000 : 20000)) {
-    if (clipQueued(c)) c.resumeAfterClip = true;
+    if (c.watching) retry(c);
+    else if (clipQueued(c)) c.resumeAfterClip = true;
     else retry(c);
     return;
   }
   c.pingId++;
   c.pingSent = now;
   send(c, {type: "ping", id: c.pingId});
-  if (c.work && !c.sources.size && !c.cue && !c.warned && now - c.lastProgress > 12000) {
+  if (c.watching) return;
+  if (fillers.getAttribute("aria-pressed") === "true" && c.work && !c.sources.size && !c.cue && !c.warned && now - c.lastProgress > 12000) {
     c.warned = true;
     voiceCue(c, "waiting");
   }
@@ -310,14 +362,16 @@ function paintLine(type, text, turn) {
     const row = document.createElement("p"), who = document.createElement("span");
     const span = document.createElement("span");
     who.className = "speaker";
-    who.textContent = type === "user" ? "你" : "小廣同學";
+    who.textContent = type === "user" ? (call?.watching ? "對方" : "你") : "小廣同學";
     row.append(who, span);
     transcript.append(row);
     lastLine = {type, turn, span};
     while (transcript.childElementCount > 40) transcript.firstElementChild.remove();
   }
   lastLine.span.textContent = text;
+  if (type === "user") showHeard(`聽到：${text}`);
   transcript.scrollTop = transcript.scrollHeight;
+  lastLine.span.parentElement?.scrollIntoView({block: "nearest"});
 }
 
 function showSources(items) {
@@ -333,6 +387,17 @@ function showSources(items) {
     row.append(link, " ");
   });
   transcript.append(row);
+}
+
+function flushPlayback(c) {
+  cancelCue(c);
+  clearTimeout(c.cueTimer);
+  c.cueTimer = 0;
+  c.work = false;
+  c.warned = false;
+  c.finished = false;
+  c.dropped = 0;
+  releaseFloor(c);
 }
 
 function clearAudio(c) {
@@ -405,34 +470,91 @@ function play(c, pcm) {
   c.next += buffer.duration;
 }
 
+function resetTranscript() {
+  transcript.replaceChildren();
+  const placeholder = document.createElement("p");
+  placeholder.className = "placeholder";
+  placeholder.textContent = "小廣同學只會顯示它打算回覆的對話。";
+  transcript.append(placeholder);
+  lastLine = null;
+  showHeard("");
+}
+
 function stop(c, error) {
   if (call !== c) return;
   call = null;
   clearTimeout(c.connectionTimer);
   clearTimeout(c.retryTimer);
   clearInterval(c.heartbeat);
+  clearTimeout(c.cueTimer);
+  clearTimeout(c.endTimer);
   cancelCue(c);
   clearAudio(c);
   hideDownload();
+  c.pendingMic = [];
   if (c.ws && c.ws.readyState < WebSocket.CLOSING) c.ws.close();
   c.capture?.disconnect();
-  c.stream?.getTracks().forEach((track) => track.stop());
+  c.stream?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
   if (c.audio?.state !== "closed") c.audio?.close().catch(() => {});
   login.hidden = false;
   language(c, {});
+  tone.disabled = mode.disabled = speed.disabled = false;
+  byId("llm").disabled = false;
+  byId("memory").disabled = false;
   byId("applied").hidden = true;
   clearTimeout(c.appliedTimer);
+  resetTranscript();
+  renderPerf({metrics: {}});
   byId("start").disabled = false;
   mute.disabled = end.disabled = halt.disabled = fillers.disabled = unstable.disabled =
     ask.disabled = askSend.disabled = true;
   mute.setAttribute("aria-pressed", "false");
   mute.textContent = "靜音";
   state("offline");
+  paintSession();
   message(error);
+}
+
+function releaseLocalMedia(c) {
+  c.pendingMic = [];
+  c.capture?.disconnect();
+  c.mic?.disconnect();
+  c.stream?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
+  c.stream = c.capture = c.mic = null;
+  c.hasMic = false;
+  if (c.audio?.state !== "closed") c.audio?.close().catch(() => {});
+  c.audio = null;
+  c.textOnly = true;
+}
+
+function showWatch(c, data) {
+  c.watching = true;
+  c.online = false;
+  releaseLocalMedia(c);
+  clearTimeout(c.connectionTimer);
+  login.hidden = true;
+  mute.disabled = end.disabled = halt.disabled = fillers.disabled = unstable.disabled =
+    ask.disabled = askSend.disabled = true;
+  voice.disabled = tone.disabled = mode.disabled = speed.disabled = true;
+  byId("llm").disabled = true;
+  byId("memory").disabled = true;
+  transcript.closest("details").open = true;
+  resetTranscript();
+  for (const line of data.lines || []) {
+    if (line?.text) paintLine(line.type === "assistant" ? "assistant" : "user", line.text, line.turn);
+  }
+  state(data.state || "standby");
+  message("另一台正在通話。這台只能看狀態和文字，不能互動。");
+  if (!c.heartbeat) {
+    c.lastPong = performance.now();
+    c.pingId = 0;
+    c.heartbeat = setInterval(() => heartbeat(c), 2000);
+  }
 }
 
 function receive(c, event) {
   if (call !== c) return;
+  if (c.watching && event.data instanceof ArrayBuffer) return;
   if (event.data instanceof ArrayBuffer) {
     const turn = event.data.byteLength >= 4 ? new DataView(event.data).getUint32(0, true) : c.turn;
     if (c.turn && turn !== c.turn) return;
@@ -478,8 +600,17 @@ function receive(c, event) {
       }
       heartbeat(c);
       c.heartbeat = setInterval(() => heartbeat(c), 2000);
+      flushMic(c);
+      break;
+    case "watching":
+      showWatch(c, data);
+      break;
+    case "watch_ended":
+      c.watchEnded = true;
+      stop(c, "對方已結束通話，可以開始通話。");
       break;
     case "error":
+      if (c.watching) break;
       if (c.startedOnce && !data.permanent) retry(c);
       else stop(c, data.text);
       break;
@@ -530,17 +661,26 @@ function receive(c, event) {
       c.waitState = "thinking";
       break;
     case "clear":
+      if (c.watching) {
+        resetTranscript();
+        break;
+      }
+      if (c.ending) break;
       c.holdPlay = false;
       c.hearStop = false;
       c.work = false;
       c.finished = false;
-      if (c.cue) cancelCue(c);
+      c.warned = false;
+      cancelCue(c);
+      clearTimeout(c.cueTimer);
+      c.cueTimer = 0;
       clearAudio(c);
       if (data.turn != null) c.turn = data.turn;
       c.waitState = "ready";
       state("ready");
       break;
     case "llm":
+      if (c.watching) break;
       paintModelProgress(data);
       if (data.phase === "ready") stop(c, "模型已就緒，請按開始通話。");
       else if (data.phase === "error") stop(c, data.error || "更換模型失敗，請再按開始通話。");
@@ -556,17 +696,21 @@ function receive(c, event) {
       }
       break;
     case "forgotten":
-      transcript.replaceChildren();
-      lastLine = null;
+      resetTranscript();
+      if (c.ending) stop(c);
       break;
     case "user":
     case "assistant":
       // Drop late chunks from a halted / superseded turn.
-      if (c.turn && data.turn != null && data.turn !== c.turn) break;
+      if (!c.watching && c.turn && data.turn != null && data.turn !== c.turn) break;
       c.lastProgress = performance.now();
       paintLine(data.type, data.text, data.turn);
       break;
     case "sources":
+      if (c.watching) {
+        showSources(data.items || []);
+        break;
+      }
       if (c.holdPlay) break;
       c.waitState = "thinking";
       if (stage.dataset.state === "searching") state("thinking");
@@ -595,6 +739,7 @@ function receive(c, event) {
       break;
     }
     case "floor":
+      if (c.watching) break;
       c.holdPlay = !!data.hold;
       if (c.holdPlay) {
         c.hearStop = false;
@@ -619,6 +764,7 @@ function receive(c, event) {
       paintPlan(c, data.plan);
       break;
     case "notice":
+      if (c.watching) break;
       c.work = false;
       message(data.text);
       if (data.kind === "temporary" && !c.sources.size && !c.warned) voiceCue(c, "waiting");
@@ -626,7 +772,23 @@ function receive(c, event) {
   }
 }
 
-async function attachMicrophone(c) {
+function micConstraints() {
+  return {video: false, audio: {
+    channelCount: {ideal: 1}, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+  }};
+}
+
+function flushMic(c) {
+  const queued = c.pendingMic;
+  if (!queued?.length || !c.rate || c.ws?.readyState !== WebSocket.OPEN) return;
+  c.pendingMic = [];
+  for (const buffer of queued) {
+    if (c.ws.bufferedAmount > 8192) { c.dropped++; break; }
+    c.ws.send(buffer);
+  }
+}
+
+async function attachMicrophone(c, presetStream) {
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
     return false;
   }
@@ -634,9 +796,7 @@ async function attachMicrophone(c) {
   if (!Ctx) return false;
   c.audio = new Ctx({latencyHint: "interactive"});
   const unlock = c.audio.resume().then(() => true, () => false);
-  const stream = await navigator.mediaDevices.getUserMedia({video: false, audio: {
-    channelCount: {ideal: 1}, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
-  }});
+  const stream = presetStream || await navigator.mediaDevices.getUserMedia(micConstraints());
   if (call !== c) {
     stream.getTracks().forEach((track) => track.stop());
     return false;
@@ -660,7 +820,16 @@ async function attachMicrophone(c) {
     if (call !== c) return;
     // Always paint level while the mic is open (including thinking/searching).
     if (!c.muted || c.holdPlay) paintMicLevel(data.level * 12);
-    if (!c.rate || c.cue || c.ws?.readyState !== WebSocket.OPEN) return;
+    // Keep speech said while the socket is still opening, or the first wake is only a tail.
+    if (!c.rate || c.ws?.readyState !== WebSocket.OPEN) {
+      if (!c.muted && !c.cue && data.buffer) {
+        (c.pendingMic ||= []).push(data.buffer);
+        if (c.pendingMic.length > 60) c.pendingMic.shift();
+      }
+      return;
+    }
+    flushMic(c);
+    if (c.cue) return;
     if (c.holdPlay ? !c.hearStop : c.muted) return;
     if (c.ws.bufferedAmount > 8192) { c.dropped++; return; }
     c.ws.send(data.buffer);
@@ -739,6 +908,7 @@ login.addEventListener("submit", async (event) => {
 });
 
 byId("llm").addEventListener("change", () => {
+  if (call?.watching) return;
   const id = byId("llm").value;
   if (call?.online) send(call, {type: "llm", value: id});
   else {
@@ -754,7 +924,7 @@ fetch("/api/llm").then((response) => response.json()).then((data) => {
   if (data.current && byId("llm").querySelector(`option[value="${data.current}"]`)) byId("llm").value = data.current;
 }).catch(() => {});
 for (const el of [voice, tone, mode, speed]) {
-  el.addEventListener("change", () => { if (call?.online) send(call, {type: "settings", ...settings()}); });
+  el.addEventListener("change", () => { if (call?.online && !call.watching) send(call, {type: "settings", ...settings()}); });
 }
 speed.addEventListener("input", () => { byId("speed-value").value = `${Number(speed.value).toFixed(2)}×`; });
 function releaseFloor(c) {
@@ -769,27 +939,31 @@ function releaseFloor(c) {
 
 halt.addEventListener("click", () => {
   const c = call;
-  if (!c?.startedOnce) return;
-  releaseFloor(c);
+  if (!c?.startedOnce || c.watching) return;
+  flushPlayback(c);
   // Advance local turn so late websocket chunks from the old reply are ignored.
   c.turn = (c.turn || 0) + 1;
-  c.finished = false;
   state("ready");
+  message("已停止回話，請再說一次。");
   send(c, {type: "halt"});
 });
 for (const [id, action] of [["plan-review", "review"], ["plan-execute", "execute"], ["plan-dismiss", "dismiss"]]) {
   byId(id).addEventListener("click", () => {
-    if (!call?.online || !call.planId) return;
+    if (!call?.online || call.watching || !call.planId) return;
     send(call, {type: "plan", action, id: call.planId});
   });
 }
 fillers.addEventListener("click", () => {
-  paintFillers(fillers.getAttribute("aria-pressed") !== "true");
-  if (call?.online) send(call, {type: "settings", ...settings()});
+  const on = fillers.getAttribute("aria-pressed") !== "true";
+  paintFillers(on);
+  const c = call;
+  if (!on && c) cancelCue(c);
+  else if (on && c?.work && !c.sources.size && !c.cue) voiceCue(c, "waiting");
+  if (c?.online && !c.watching) send(c, {type: "settings", ...settings()});
 });
 unstable.addEventListener("click", () => {
   const c = call;
-  if (!c?.startedOnce) return;
+  if (!c?.startedOnce || c.watching) return;
   releaseFloor(c);
   // Drop audio already on the way. The server also clears its queue before the new line.
   c.turn = (c.turn || 0) + 1;
@@ -802,13 +976,13 @@ byId("composer").addEventListener("submit", (event) => {
   event.preventDefault();
   const c = call;
   const text = ask.value.trim();
-  if (!c?.online || !text) return;
+  if (!c?.online || c.watching || !text) return;
   ask.value = "";
   send(c, {type: "text", text});
 });
 mute.addEventListener("click", () => {
   const c = call;
-  if (!c?.startedOnce) return;
+  if (!c?.startedOnce || c.watching) return;
   if (c.holdPlay) {
     c.hearStop = !c.hearStop;
     mute.setAttribute("aria-pressed", String(c.hearStop));
@@ -823,7 +997,35 @@ mute.addEventListener("click", () => {
   if (c.muted) { c.work = false; clearAudio(c); }
   send(c, {type: "mute", value: c.muted});
 });
-end.addEventListener("click", () => { if (call) stop(call); });
+end.addEventListener("click", () => {
+  const c = call;
+  if (!c?.startedOnce || c.watching || c.ending) return;
+  c.ending = true;
+  paintSession();
+  flushPlayback(c);
+  c.turn = (c.turn || 0) + 1;
+  send(c, {type: "end"});
+  // Leave after the server drops the saved memory. Don't wait if the socket is already gone.
+  c.endTimer = setTimeout(() => { if (call === c) stop(c); }, 800);
+});
+function beginWatch() {
+  if (call) return;
+  const c = {
+    muted: true, holdPlay: false, hearStop: false, turn: 0, rate: 0, next: 0, finished: false,
+    waitState: "thinking", sources: new Set(), online: false, startedOnce: false, retries: 0,
+    watching: true, textOnly: true,
+    language: ["zh", "en", "yue", "nan"].includes(localStorage.getItem("humanlike-language"))
+      ? localStorage.getItem("humanlike-language") : "zh", metrics: {}, dropped: 0, hasMic: false, hasSpeaker: false,
+  };
+  call = c;
+  byId("start").disabled = true;
+  state("connecting");
+  connect(c);
+}
+
 window.addEventListener("pagehide", () => { if (call) stop(call); });
 prepareOffline();
 byId("start").disabled = false;
+fetch("/api/health").then((response) => response.json()).then((data) => {
+  if (data.busy && !call) beginWatch();
+}).catch(() => {});

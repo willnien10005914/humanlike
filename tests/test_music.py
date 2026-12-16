@@ -7,7 +7,7 @@ from unittest.mock import patch
 import io
 import wave
 
-from music import MusicAgent, choose_entry, pcm_from_wav, progress_percent
+from music import MusicAgent, audio_query, choose_entry, pcm_from_wav, progress_percent
 
 
 class MusicAgentTests(unittest.TestCase):
@@ -25,8 +25,16 @@ class MusicAgentTests(unittest.TestCase):
         self.assertEqual(agent.interpret("我想聽聖誕歌"), {"skill": "title", "query": "christmas songs official audio"})
         self.assertEqual(agent.interpret("播kpop"), {"skill": "title", "query": "kpop official audio"})
         self.assertEqual(agent.interpret("kpop"), {"skill": "title", "query": "kpop official audio"})
+        self.assertEqual(agent.interpret("播 blackpink"), {"skill": "title", "query": "BLACKPINK"})
+        self.assertEqual(agent.interpret("blackpink"), {"skill": "title", "query": "BLACKPINK"})
+        self.assertEqual(agent.interpret("播 A20 NEON"), {"skill": "title", "query": "A2O LITE NEON"})
+        self.assertEqual(agent.interpret("播放 A2O LITE"), {"skill": "title", "query": "A2O LITE NEON"})
+        self.assertEqual(agent.interpret("播 neon"), {"skill": "title", "query": "A2O LITE NEON"})
+        self.assertEqual(audio_query("BLACKPINK"), "BLACKPINK official audio")
+        self.assertEqual(audio_query("kpop official audio"), "kpop official audio")
         self.assertEqual(agent.interpret("K popop"), {"skill": "title", "query": "kpop official audio"})
         self.assertEqual(agent.interpret("放一首 Christmas"), {"skill": "title", "query": "christmas songs official audio"})
+        self.assertEqual(agent.interpret("christmas songs"), {"skill": "title", "query": "christmas songs official audio"})
         self.assertEqual(agent.interpret("播新聞"), {"skill": "news"})
         self.assertEqual(agent.interpret("播放 CNN 新聞"), {"skill": "news"})
         self.assertIsNone(agent.interpret("放輕鬆"))
@@ -51,6 +59,18 @@ class MusicAgentTests(unittest.TestCase):
                     self.assertEqual(agent.find_title("New Song")["title"], "New Song")
                     store.assert_called_once()
                     self.assertEqual(agent.find_popular()["id"], "abc123")
+
+    def test_catalog_video_is_used_before_another_search(self):
+        agent = MusicAgent(Path(tempfile.mkdtemp()))
+        with patch.object(agent, "_store", return_value={"id": "KGK2KZOFAPE", "title": "NEON", "file": "a.webm"}) as store:
+            with patch.object(agent, "_search") as search:
+                got = agent.find_known([{
+                    "title": "NEON", "video_id": "KGK2KZOFAPE", "genre": "kpop",
+                    "query": "A2O LITE NEON official audio",
+                }])
+        self.assertEqual(got["title"], "NEON")
+        search.assert_not_called()
+        store.assert_called_once()
 
     def test_progress_and_playable_audio(self):
         self.assertEqual(progress_percent("[download]  42.5% of 3.00MiB"), 42.5)

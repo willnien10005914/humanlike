@@ -138,9 +138,7 @@ class Memory:
             return {"zh": zh, "yue": yue, "en": en, "nan": nan}[lang]
 
         if FORGET.fullmatch(text.strip(" 。！!.")):
-            with self.db:
-                self.db.execute("DELETE FROM prefs")
-                self.db.execute("DELETE FROM turns")
+            self.wipe()
             return line("已清除你的對話和名字。", "清咗你嘅對話同名喇。", "I've cleared your name and conversation history.",
                         "你的對話佮名我清掉矣。")
         if ASK_FRIEND.search(text):
@@ -180,6 +178,12 @@ class Memory:
             return line("目前還沒有上一段對話。", "暫時未有之前嘅對話。", "I don't have an earlier conversation yet.",
                         "這馬猶未有頭前的對話。")
         return ""
+
+    def wipe(self):
+        """Drop the saved name, notes and conversation. The next call starts blank."""
+        with self.db:
+            self.db.execute("DELETE FROM prefs")
+            self.db.execute("DELETE FROM turns")
 
     def close(self):
         self.db.close()
