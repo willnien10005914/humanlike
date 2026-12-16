@@ -553,6 +553,37 @@ def addressed_text(text):
     return bool(match), text[match.end():].strip() if match else text
 
 
+# STT homophones heard in the 2026-12-16 voice test. Each fix is gated on
+# context so ordinary sentences keep their words:「微達」only becomes「輝達」
+# next to stock talk, and「蓋成中文」only becomes「改成中文」in switch-command
+# position (utterance start / after a clause break, optional 請/幫我/我要…,
+# and nothing but a particle, 回答/模式, a clause break or the end after the
+# language name) —「蓋成中文學校」or「招牌蓋成中文」stay untouched.
+_STOCK_CONTEXT = re.compile(
+    r"股價|股票|股市|報價|市值|收盤|開盤|漲|跌|\bnvda\b|\bnvidia\b|stock|share price", re.I)
+_COMMAND_HEAD = r"(^|[，,、：:\s])((?:請你|請|麻煩你|麻煩|幫我|我要|我想|那你|那|再|然後|你|妳)?)\s*"
+_SWITCH_TAIL = (
+    r"(?=$|[。！!？?\s]*$|[，,、；;：:]|(?:回答|回覆|模式)"
+    r"|(?:吧|啊|呀|喔|啦|好嗎)(?:[。！!？?\s]|$))"
+)
+_TAIWANESE_MISHEARD = re.compile(
+    _COMMAND_HEAD + r"(?:竊[臺台][宇語魚]|切[臺台]宇)" + _SWITCH_TAIL)
+_GAI_SWITCH = re.compile(
+    _COMMAND_HEAD + r"蓋成(中文|國語|普通話|華語|英文|英語|台語|臺語|廣東話|粵語)" + _SWITCH_TAIL)
+
+
+def correct_homophones(text):
+    """Fix known STT homophones in a spoken utterance, context permitting."""
+    if not text:
+        return text
+    if _STOCK_CONTEXT.search(text):
+        # (?!到) keeps a name arriving somewhere (「微達到機場」) intact.
+        text = re.sub(r"微達(?!到)", "輝達", text)
+    text = _TAIWANESE_MISHEARD.sub(r"\1\2切台語", text)
+    text = _GAI_SWITCH.sub(r"\1\2改成\3", text)
+    return text
+
+
 def split_phrase(buffer):
     for stop in PUNCT.finditer(buffer):
         if stop.end() >= 5:
@@ -1847,6 +1878,7 @@ class Conversation:
             )
             await self.perf(asr=millis(started))
             woke, text = addressed_text(recognition.text[:400])
+            text = correct_homophones(text)
             resumed = woke and self.sleeping
             if not woke and (self.sleeping or (self.mode == "wake" and not self.active())):
                 await self.attention("paused" if self.sleeping else "wake")

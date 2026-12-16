@@ -11,7 +11,8 @@ import numpy as np
 import attention
 from conversation import (
     NAMED_CHATTER, clock_reply,
-    Conversation, DATE_ASK, addressed_text, calendar_reply, confirmed_weather_place, is_affirmation,
+    Conversation, DATE_ASK, addressed_text, calendar_reply, confirmed_weather_place, correct_homophones,
+    is_affirmation,
     looks_like_mandarin, mostly_cjk, polish, requested_language,
     split_phrase, strip_language_request, switch_only, switch_question, wants_media_stop, wants_stop,
 )
@@ -568,6 +569,62 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.say("小廣同學，切台語")  # repeat within dedupe window still acks
         self.assertEqual(self.session.language, "nan")
         self.assertEqual(len(self.wire.of("user")), users + 1)
+
+    def test_stt_homophone_correction_is_context_safe(self):
+        # 2026-12-16 voice test mishearings, fixed only in the right context.
+        for heard, fixed in (
+            ("微達的股價是多少", "輝達的股價是多少"),
+            ("微達為什麼跌", "輝達為什麼跌"),
+            ("查一下微達的股票", "查一下輝達的股票"),
+            ("竊臺宇", "切台語"), ("竊台語", "切台語"), ("切臺宇", "切台語"),
+            ("竊臺語", "切台語"), ("切台宇", "切台語"), ("幫我竊臺宇", "幫我切台語"),
+            ("蓋成中文", "改成中文"), ("請蓋成中文。", "請改成中文。"),
+            ("蓋成中文，今天天氣如何", "改成中文，今天天氣如何"),
+            ("蓋成英文", "改成英文"), ("蓋成台語", "改成台語"),
+        ):
+            self.assertEqual(correct_homophones(heard), fixed, heard)
+        self.assertEqual(requested_language(correct_homophones("竊臺宇")), "nan")
+        self.assertTrue(switch_only(correct_homophones("竊台語")))
+        self.assertEqual(requested_language(correct_homophones("蓋成中文")), "zh")
+        self.assertTrue(switch_only(correct_homophones("蓋成中文")))
+        # Ordinary sentences keep their words: no stock talk, no switch command.
+        for plain in (
+            "微達今天來我家吃飯",
+            "微達到機場了，幫我看股價",
+            "竊台語課本被偷了",
+            "這棟房子蓋成中文學校",
+            "蓋成中文招牌很漂亮",
+            "他把招牌蓋成中文",
+            "蓋成中文吧台很漂亮",
+        ):
+            self.assertEqual(correct_homophones(plain), plain, plain)
+            self.assertIsNone(requested_language(correct_homophones(plain)), plain)
+
+    async def test_misheard_switch_and_stock_utterances_end_to_end(self):
+        await self.say("小廣同學，竊臺宇")
+        self.assertEqual(self.session.language, "nan")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "切台語")
+        await self.say("小廣同學，蓋成中文")
+        self.assertEqual(self.session.language, "zh")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "改成中文")
+        seen = []
+
+        async def lookup(kind, text, lang):
+            seen.append((kind, text))
+            return [{"url": "https://example.test/news", "title": text, "snippet": "背景資料"}]
+
+        self.b.lookup = lookup
+        await self.say("小廣同學，微達股價為什麼跌？")
+        self.assertEqual(seen[0][0], "news")
+        self.assertIn("輝達", seen[0][1])
+        self.assertNotIn("微達", seen[0][1])
+        # A real 蓋成 sentence is answered as-is, not treated as a switch.
+        self.b.streamed = False
+        await self.say("小廣同學，這棟大樓蓋成中文學校了")
+        self.assertEqual(self.session.language, "zh")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "這棟大樓蓋成中文學校了")
+        self.assertTrue(self.b.streamed)
+        self.assertFalse(self.wire.of("assistant")[-1]["text"].startswith("switch"))
 
     async def test_male_female_voice_switch_changes_tts(self):
         await self.session.control({"type": "settings", "voice": "male"})
