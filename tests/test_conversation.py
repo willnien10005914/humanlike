@@ -434,6 +434,32 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requested_language("不要講台語，用廣東話"), "yue")
         self.assertEqual(requested_language("不要講台語"), "zh")
         self.assertIsNone(requested_language("今天的台語新聞"))
+        # Language-switch commands are understood in every reply mode, in any language.
+        for phrase, lang in (("改成中文", "zh"), ("切中文", "zh"), ("中文", "zh"),
+                             ("換做中文", "zh"), ("講返中文", "zh"), ("用中文講", "zh"),
+                             ("Please change to traditional Chinese", "zh"),
+                             ("change to Chinese", "zh"), ("改做台語", "nan"),
+                             ("切做廣東話", "yue"), ("英文", "en"), ("改成英文", "en")):
+            self.assertEqual(requested_language(phrase), lang, phrase)
+            self.assertTrue(switch_only(phrase), phrase)
+
+    async def test_chinese_switch_command_while_in_english_mode(self):
+        await self.say("小廣同學，用英文回答。")
+        self.assertEqual(self.session.language, "en")
+        await self.say("小廣同學，改成中文")
+        self.assertEqual(self.session.language, "zh")
+        await self.say("小廣同學，切台語")
+        self.assertEqual(self.session.language, "nan")
+        await self.say("小廣同學，講返中文")
+        self.assertEqual(self.session.language, "zh")
+
+    async def test_same_sentence_delivered_twice_answered_once(self):
+        await self.say("小廣同學，今天有什麼新聞？")
+        users = len(self.wire.of("user"))
+        assistants = len(self.wire.of("assistant"))
+        await self.say("小廣同學，今天有什麼新聞？")
+        self.assertEqual(len(self.wire.of("user")), users)
+        self.assertEqual(len(self.wire.of("assistant")), assistants)
 
     async def test_yes_answers_confirmed_taipei_weather(self):
         self.session.mode = "direct"

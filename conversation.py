@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import contextlib
 import logging
 import os
@@ -104,7 +105,7 @@ SLEEP = re.compile(
     r"旁聽|停止對話|不在跟你說話|(?:們)?(?:在|要|先)?跟別人(?:說話|聊天))"
     r"(?:吧|喔|啦|啊|囉|好嗎)?(?:我們?(?:在|要|先)?跟別人(?:聊天|說話))?|"
     r"(?:please)?(?:gotosleep|stoplistening|takeabreak|holdon|stayquiet|dontreply))$", re.I)
-YUE = re.compile(r"(?:廣東話|粵語|廣州話)|\b(?:in|speak|use|switch to) Cantonese\b", re.I)
+YUE = re.compile(r"(?:廣東話|粵語|廣州話)|\b(?:in|speak|use|switch(?:\s+to)?|change(?:\s+to)?|reply in|answer in) Cantonese\b", re.I)
 NAN = re.compile(r"(?:台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話)|\b(?:taiwanese|hokkien|minnan|min nan)\b", re.I)
 REFUSE_YUE = re.compile(r"(?:不要|別再|別|唔好|唔使|停止).{0,8}(?:廣東話|粵語|廣州話)")
 REFUSE_NAN = re.compile(r"(?:不要|別再|別|唔好|唔使|停止).{0,8}(?:台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話)")
@@ -112,8 +113,8 @@ REFUSE_LANG = re.compile(
     r"(?:不要|別再|別|唔好|唔使|停止).{0,4}?"
     r"(?:廣東話|粵語|廣州話|台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|英文|英語|國語|普通話|中文|華語)"
 )
-ZH = re.compile(r"中文|國語|普通話|華語|\b(?:in|speak|use|switch to) (?:Mandarin|Chinese)\b", re.I)
-SWITCH_VERB = re.compile(r"用|講|說|轉|換|改|切|答|回|speak|switch|use|reply|answer|respond", re.I)
+ZH = re.compile(r"中文|國語|普通話|華語|\b(?:in|speak|use|switch(?:\s+to)?|change(?:\s+to)?|reply in|answer in) (?:traditional\s+)?(?:Mandarin|Chinese)\b", re.I)
+SWITCH_VERB = re.compile(r"用|講|說|轉|換|改|切|答|回|speak|switch|change|use|reply|answer|respond", re.I)
 TRAVEL = re.compile(r"旅遊|旅行|旅[行遊]景點|去哪[裡裏]玩|去邊度玩|\b(?:travel\w*|trip|vacation|holiday|destinations?)\b", re.I)
 MORE = re.compile(r"^(?:好(?:的|呀|啊)?|可以|要|想聽|想|講吧|請?繼續(?:說|講)?|再說一點|說來聽聽|"
                   r"有咩補充|講多啲|yes|sure|goon|tellmemore|more|continue|ok(?:ay)?)$", re.I)
@@ -199,6 +200,10 @@ def requested_language(text):
         return "nan"
     if re.fullmatch(r"(?:請)?(?:廣東話|粵語|廣州話)[。！!？?\s]*", bare):
         return "yue"
+    if re.fullmatch(r"(?:請)?(?:中文|國語|普通話|華語)[。！!？?\s]*", bare):
+        return "zh"
+    if re.fullmatch(r"(?:請)?(?:英文|英語)[。！!？?\s]*", bare):
+        return "en"
     verb = bool(SWITCH_VERB.search(text)) or bool(re.search(r"會.{0,4}(?:說|講)?.{0,4}(?:台語|臺語|台灣話|臺灣話|閩南)", text))
     if not verb:
         return None
@@ -397,7 +402,7 @@ def strip_language_request(text):
         return ""
     cleaned = text
     cleaned = re.sub(
-        r"\b(?:please\s+)?(?:reply|answer|respond)\s+in\s+english\b",
+        r"\b(?:please\s+)?(?:reply|answer|respond|speak|switch|change)(?:\s+to|\s+in)?\s+(?:traditional\s+)?(?:english|mandarin|chinese|cantonese|taiwanese|hokkien)\b",
         " ",
         cleaned,
         flags=re.I,
@@ -406,8 +411,8 @@ def strip_language_request(text):
     cleaned = re.sub(
         r"(?:那你|那麼|那|請你|請|麻煩|可以)?"
         r"(?:再)?"
-        r"(?:講回|改回|換回|切回|改成|換成|切成|改用|換用|講返|說回|用|講|說|轉|換|改|切)"
-        r"(?:回|成|成用|返)?"
+        r"(?:講回|改回|換回|切回|改成|換成|切成|改做|換做|切做|轉做|改用|換用|講返|說回|用|講|說|轉|換|改|切)"
+        r"(?:回|成|成用|做|返)?"
         r"(?:廣東話|粵語|廣州話|普通話|國語|中文|華文|華語|英文|英語|台語|臺語|台灣話|臺灣話|閩南語|閩南話|"
         r"(?:in|speak|use|switch to)\s+(?:Mandarin|Chinese|English|Cantonese|Taiwanese|Hokkien))",
         " ",
@@ -499,7 +504,7 @@ def switch_only(text):
         r"用|講|說|轉|換|改|切|返|回|來|"
         r"廣東話|粵語|廣州話|中文|國語|普通話|華語|英文|英語|"
         r"台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|"
-        r"mandarin|english|cantonese|taiwanese|hokkien|minnan|min nan|speak|switch|use|reply|answer|respond|please|in|吧|啊|呀|嗎|呢|了|喔|啦|好嗎|一下|"
+        r"mandarin|english|cantonese|taiwanese|hokkien|minnan|min nan|traditional|speak|switch|change|use|reply|answer|respond|please|in|做|吧|啊|呀|嗎|呢|了|喔|啦|好嗎|一下|"
         r"那|然後|接著|並且|而且|跟我|問一下|告訴我|請問|到|至|為|個|給|聽|\bto\b",
         "", rest, flags=re.I)
     return not COMPACT.sub("", rest)
@@ -625,6 +630,10 @@ class Conversation:
         self.audio_until = 0.
         self.profile = Profile()
         self.last_unclear = 0.
+        self._last_answered_key = ""
+        self._last_answered_at = 0.
+        self._last_audio_key = b""
+        self._last_audio_at = 0.
         self.recent = {}
         self.active_until = 0.
         self.in_speech = False
@@ -678,6 +687,19 @@ class Conversation:
 
     def active(self):
         return time.monotonic() < self.active_until
+
+    def _duplicate_turn(self, text):
+        """Same sentence re-delivered within seconds (VAD/recognition restart) is one turn."""
+        key = COMPACT.sub("", text or "").lower()
+        if len(key) < 4 or re.search(r"再|又|again|another|more", text or "", re.I):
+            # 「再講一個笑話」is an intentional repeat, not a re-delivery.
+            self._last_answered_key, self._last_answered_at = key, time.monotonic()
+            return False
+        now = time.monotonic()
+        if key == self._last_answered_key and now - self._last_answered_at < 8:
+            return True
+        self._last_answered_key, self._last_answered_at = key, now
+        return False
 
     async def emit(self, typ, **data):
         await self.socket.send_json({"type": typ, **data})
@@ -878,6 +900,11 @@ class Conversation:
 
     async def begin_utterance(self, samples):
         """One completed utterance, one epoch, one task. Older work is cancelled first."""
+        audio_key = hashlib.sha1(samples.tobytes()).digest() if hasattr(samples, "tobytes") else b""
+        now = time.monotonic()
+        if audio_key and audio_key == self._last_audio_key and now - self._last_audio_at < 8:
+            return
+        self._last_audio_key, self._last_audio_at = audio_key, now
         if self.task and not self.task.done():
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1757,6 +1784,9 @@ class Conversation:
             self.audio_until = 0.
             self.metrics = {}
             self.active_until = time.monotonic() + WINDOW_SECONDS
+            if self._duplicate_turn(text):
+                await self.idle()
+                return
             requested = requested_language(text)
             if requested:
                 await self.adopt_language(requested, remind=True)
@@ -1868,6 +1898,9 @@ class Conversation:
                 if verdict == "unclear":
                     await self.unclear(voice.seconds)
                     return
+            if text and self._duplicate_turn(text):
+                await self.idle(away=True)
+                return
             if voice.embedding is not None and voice.seconds >= MIN_ENROLL_SECONDS and (
                     self.profile.vector is None or sim is None or sim >= LOW or woke):
                 self.profile.update(voice.embedding, voice.db, replace=woke and sim is not None and sim < LOW)
