@@ -576,6 +576,12 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             ("微達的股價是多少", "輝達的股價是多少"),
             ("微達為什麼跌", "輝達為什麼跌"),
             ("查一下微達的股票", "查一下輝達的股票"),
+            ("space act股價多少", "SpaceX股價多少"),
+            ("spaceact的股價是多少", "SpaceX的股價是多少"),
+            ("Space Act 股票為什麼跌", "SpaceX 股票為什麼跌"),
+            ("查一下 SPACE-ACT 的報價", "查一下 SpaceX 的報價"),
+            ("space_act ticker", "SpaceX ticker"),
+            ("what is the space act stock price", "what is the SpaceX stock price"),
             ("竊臺宇", "切台語"), ("竊台語", "切台語"), ("切臺宇", "切台語"),
             ("竊臺語", "切台語"), ("切台宇", "切台語"), ("幫我竊臺宇", "幫我切台語"),
             ("蓋成中文", "改成中文"), ("請蓋成中文。", "請改成中文。"),
@@ -587,10 +593,18 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(switch_only(correct_homophones("竊台語")))
         self.assertEqual(requested_language(correct_homophones("蓋成中文")), "zh")
         self.assertTrue(switch_only(correct_homophones("蓋成中文")))
+        # Corrected SpaceX (SPCX) feeds the quote query, not the mishearing.
+        query = stock_query(correct_homophones("space act股價多少"))
+        self.assertIn("SpaceX", query)
+        self.assertNotIn("space act", query.lower())
         # Ordinary sentences keep their words: no stock talk, no switch command.
         for plain in (
             "微達今天來我家吃飯",
             "微達到機場了，幫我看股價",
+            "space act 是什麼意思",
+            "我昨天看了一部叫 spaceact 的電影",
+            "space action 的股價是多少",
+            "workspace act 的股價是多少",
             "竊台語課本被偷了",
             "這棟房子蓋成中文學校",
             "蓋成中文招牌很漂亮",
@@ -618,6 +632,12 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[0][0], "news")
         self.assertIn("輝達", seen[0][1])
         self.assertNotIn("微達", seen[0][1])
+        await self.say("小廣同學，space act股價多少？")
+        # A background "extra" lookup from the news turn may interleave.
+        quote = next(item for item in seen[1:] if item[0] == "quote")
+        self.assertIn("SpaceX", quote[1])
+        self.assertNotIn("space act", quote[1].lower())
+        self.assertEqual(self.wire.of("user")[-1]["text"], "SpaceX股價多少？")
         # A real 蓋成 sentence is answered as-is, not treated as a switch.
         self.b.streamed = False
         await self.say("小廣同學，這棟大樓蓋成中文學校了")

@@ -555,12 +555,17 @@ def addressed_text(text):
 
 # STT homophones heard in the 2026-12-16 voice test. Each fix is gated on
 # context so ordinary sentences keep their words:「微達」only becomes「輝達」
-# next to stock talk, and「蓋成中文」only becomes「改成中文」in switch-command
+# and "space act" only becomes SpaceX (SPCX) next to stock talk, and
+# 「蓋成中文」only becomes「改成中文」in switch-command
 # position (utterance start / after a clause break, optional 請/幫我/我要…,
 # and nothing but a particle, 回答/模式, a clause break or the end after the
 # language name) —「蓋成中文學校」or「招牌蓋成中文」stay untouched.
 _STOCK_CONTEXT = re.compile(
-    r"股價|股票|股市|報價|市值|收盤|開盤|漲|跌|\bnvda\b|\bnvidia\b|stock|share price", re.I)
+    r"股價|股票|股市|報價|市值|收盤|開盤|漲|跌|\bnvda\b|\bnvidia\b|stock|share price|ticker|market cap", re.I)
+# "SpaceX" misheard as "space act"/"spaceact". ASCII-letter lookarounds (not
+# \b, which fails between Latin and CJK) allow「space act股價」while keeping
+# "workspace act" and "space action" intact.
+_SPACE_ACT = re.compile(r"(?<![A-Za-z])space[\s\-_]*acts?(?![A-Za-z])", re.I)
 _COMMAND_HEAD = r"(^|[，,、：:\s])((?:請你|請|麻煩你|麻煩|幫我|我要|我想|那你|那|再|然後|你|妳)?)\s*"
 _SWITCH_TAIL = (
     r"(?=$|[。！!？?\s]*$|[，,、；;：:]|(?:回答|回覆|模式)"
@@ -579,6 +584,7 @@ def correct_homophones(text):
     if _STOCK_CONTEXT.search(text):
         # (?!到) keeps a name arriving somewhere (「微達到機場」) intact.
         text = re.sub(r"微達(?!到)", "輝達", text)
+        text = _SPACE_ACT.sub("SpaceX", text)
     text = _TAIWANESE_MISHEARD.sub(r"\1\2切台語", text)
     text = _GAI_SWITCH.sub(r"\1\2改成\3", text)
     return text
