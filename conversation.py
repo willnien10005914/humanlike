@@ -193,6 +193,12 @@ def millis(since):
 
 def requested_language(text):
     """Choose an explicit language request. Mandarin wins when it and another language are both asked for."""
+    # A bare language name after the wake word is also a switch:「小廣同學，台語」.
+    _, bare = addressed_text(text or "")
+    if re.fullmatch(r"(?:請)?(?:台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話)[。！!？?\s]*", bare):
+        return "nan"
+    if re.fullmatch(r"(?:請)?(?:廣東話|粵語|廣州話)[。！!？?\s]*", bare):
+        return "yue"
     verb = bool(SWITCH_VERB.search(text)) or bool(re.search(r"會.{0,4}(?:說|講)?.{0,4}(?:台語|臺語|台灣話|臺灣話|閩南)", text))
     if not verb:
         return None
@@ -347,6 +353,10 @@ def clock_reply(lang="zh"):
         return now.strftime("It's %I:%M %p in Taipei.").replace(" 0", " ", 1)
     period = "凌晨" if hour < 5 else "早上" if hour < 12 else "中午" if hour < 14 else "下午" if hour < 18 else "晚上"
     h12 = hour if 1 <= hour <= 12 else (12 if hour in (0, 12) else hour - 12)
+    if lang == "yue":
+        return f"而家係{period}{h12}點{minute}分。" if minute else f"而家係{period}{h12}點正。"
+    if lang == "nan":
+        return f"這馬是{period}{h12}點{minute}分。" if minute else f"這馬是{period}{h12}點正。"
     if minute == 0:
         return f"現在是{period}{h12}點整。"
     return f"現在是{period}{h12}點{minute}分。"
@@ -373,11 +383,12 @@ def calendar_reply(text, lang="zh"):
             return now.strftime("Today is %B %d.")
         return f"Today is {weekday}, {now.strftime('%B %d')}."
     date_line = f"{now.month}月{now.day}號"
+    today = {"zh": "今天是", "yue": "今日係", "nan": "今仔日是"}[lang if lang in ("yue", "nan") else "zh"]
     if want_weekday and not want_date:
-        return f"今天是{weekday}。"
+        return f"{today}{weekday}。"
     if want_date and not want_weekday:
-        return f"今天是{date_line}。"
-    return f"今天是{weekday}，{date_line}。"
+        return f"{today}{date_line}。"
+    return f"{today}{weekday}，{date_line}。"
 
 
 def strip_language_request(text):
@@ -479,6 +490,7 @@ def polish(line, lang):
 
 
 def switch_only(text):
+    _, text = addressed_text(text or "")
     rest = strip_language_request(text)
     rest = re.sub(
         r"請|麻煩|幫我|你|妳|以後|接下來|現在|可以|能不能|可不可以|不要|別再|別|唔好|唔該|唔使|停止|再|"
@@ -508,6 +520,7 @@ def switch_question(text):
     """
     if not text or not requested_language(text) or switch_only(text):
         return ""
+    _, text = addressed_text(text)
     rest = strip_language_request(text).strip(" ，,。.!！？?、")
     if not rest or is_followup_only(rest):
         return ""
@@ -551,6 +564,20 @@ def split_phrase(buffer):
         if re.search(r"[\u3400-\u9fff]", buffer):
             return buffer[:72].strip(), buffer[72:].lstrip()
     return "", buffer
+
+
+_DIALECT_MARKERS = {
+    "yue": re.compile(r"喺|嘅|唔|咗|佢|我哋|冇|咩|邊度|而家|係|同你|傾偈|搵|俾|啲"),
+    "nan": re.compile(r"這馬|今仔日|無|欲|會當|佇|咧|佮|阮|伊|閣|毋|袂|啥物|佗|真|嘛|著"),
+}
+_MANDARIN_MARKERS = re.compile(r"的|了|是在|不是|沒有|什麼|怎麼|可以|現在|今天|我們|你想|我可以|幫你")
+
+
+def looks_like_mandarin(text, lang):
+    """True when a yue/nan model reply slipped back into Mandarin."""
+    if lang not in _DIALECT_MARKERS or not text:
+        return False
+    return bool(_MANDARIN_MARKERS.search(text)) and not _DIALECT_MARKERS[lang].search(text)
 
 
 class Conversation:
@@ -1026,7 +1053,9 @@ class Conversation:
         await self.emit("end_audio", turn=self.epoch)
 
     def command_lang(self, text, lang):
-        return "zh" if re.search(r"[\u3400-\u9fff]", text) else lang
+        # The selected reply language wins; a Mandarin command must not flip
+        # a Taiwanese/Cantonese session back to Mandarin.
+        return lang
 
     def launch_fetch(self, plan, speak, kind):
         """Download in a background task. It must outlive this spoken turn."""
@@ -1556,6 +1585,14 @@ class Conversation:
                 "Reply in spoken English only. Do not use any Chinese characters. "
                 f"The user said: {text}"
             )
+        elif lang == "yue":
+            user["content"] = (
+                "用香港口語廣東話回答，唔好用普通話。用戶講：" + text
+            )
+        elif lang == "nan":
+            user["content"] = (
+                "用台灣口語台語漢字回答，毋通講普通話。用戶講：" + text
+            )
         epoch = self.epoch
 
         async def generate():
@@ -1587,16 +1624,19 @@ class Conversation:
                     yield token
 
             source = read_stream()
-            if lang == "en" and not quick:
+            if lang in ("en", "yue", "nan") and not quick:
                 preview = ""
                 async for token in source:
                     preview += token.replace("\ufffd", "")
                     if re.search(r"[.!?。！？]", preview) or len(preview) >= 48:
                         break
-                if mostly_cjk(preview):
-                    user["content"] = (
-                        "Answer in English only. No Chinese characters. The user said: " + text
-                    )
+                wrong_language = mostly_cjk(preview) if lang == "en" else looks_like_mandarin(preview, lang)
+                if wrong_language:
+                    user["content"] = {
+                        "en": "Answer in English only. No Chinese characters. The user said: " + text,
+                        "yue": "頭先答錯語言。而家全程用香港口語廣東話重新回答，唔好用普通話。用戶講：" + text,
+                        "nan": "頭先答錯語言。這馬全程用台灣口語台語漢字重新回答，毋通講普通話。用戶講：" + text,
+                    }[lang]
                     source = read_stream()
                     preview = ""
                 if preview:

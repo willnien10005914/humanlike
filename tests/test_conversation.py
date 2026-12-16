@@ -10,9 +10,9 @@ import numpy as np
 
 import attention
 from conversation import (
-    NAMED_CHATTER,
+    NAMED_CHATTER, clock_reply,
     Conversation, DATE_ASK, addressed_text, calendar_reply, confirmed_weather_place, is_affirmation,
-    mostly_cjk, polish, requested_language,
+    looks_like_mandarin, mostly_cjk, polish, requested_language,
     split_phrase, strip_language_request, switch_only, switch_question, wants_media_stop, wants_stop,
 )
 from engines import FILLERS, PROMPTS, STOCK, VOICES, WHY_MOVE, Clip, Offline, Recognized, Voice, news_topic, stock_query
@@ -478,6 +478,49 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.say("小廣同學，請用閩南語。")
         self.assertEqual(self.session.language, "nan")
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
+
+
+    async def test_taiwanese_cantonese_followup_stays_in_language(self):
+        # Bare language name after wake word switches; switch-only must not re-answer.
+        self.assertEqual(requested_language("小廣同學，台語"), "nan")
+        self.assertEqual(requested_language("小廣同學，廣東話"), "yue")
+        self.assertTrue(switch_only("小廣同學，切台語"))
+        self.assertEqual(switch_question("小廣同學，切廣東話"), "")
+        self.assertTrue(looks_like_mandarin("好的，我可以幫你查天氣。", "yue"))
+        self.assertFalse(looks_like_mandarin("好呀，我而家幫你查天氣。", "yue"))
+        self.assertTrue(looks_like_mandarin("現在是下午兩點。", "nan"))
+        self.assertIn("而家係", clock_reply("yue"))
+        self.assertIn("這馬是", clock_reply("nan"))
+        self.assertIn("今日係", calendar_reply("今天星期幾？", "yue"))
+        self.assertIn("今仔日是", calendar_reply("今天星期幾？", "nan"))
+
+        replies = {
+            "yue": "好呀，我而家幫你查天氣，今日唔會落雨。",
+            "nan": "好，我這馬共你查天氣，今仔日袂落雨。",
+        }
+        for lang, phrase, expected in (
+            ("nan", "小廣同學，切台語", replies["nan"]),
+            ("yue", "小廣同學，切廣東話", replies["yue"]),
+        ):
+            calls = []
+
+            async def stream(messages, stream_lang, results, **opts):
+                calls.append((messages[-1]["content"], stream_lang))
+                # First attempt slips into Mandarin; retry must be in dialect.
+                yield "好的，我可以幫你查天氣。" if len(calls) == 1 else expected
+
+            with patch.object(self.b, "stream", stream):
+                self.b.streamed = False
+                await self.say(phrase)
+                self.assertEqual(self.session.language, lang)
+                self.assertFalse(calls)  # switch-only: no re-answer
+                await self.say("小廣同學，今天天氣如何？")
+            self.assertEqual(self.session.language, lang)
+            self.assertEqual([call[1] for call in calls], [lang, lang])
+            self.assertEqual(self.s.lang, lang)
+            spoken = self.wire.of("assistant")[-1]["text"]
+            self.assertIn(expected, spoken)
+            self.assertNotIn("我可以幫你", spoken)
 
     async def test_taiwanese_rejects_female_while_locked(self):
         await self.say("小廣同學，用台語回答。")

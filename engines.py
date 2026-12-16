@@ -888,9 +888,9 @@ class Brain:
                     "Do not end a sentence with 哦, 喔, or 噢."
                 )
             elif lang == "yue":
-                system += " 全程用廣東話，不要改回普通話或英文。"
+                system += " 全程用香港口語廣東話，唔好改返普通話或者英文。用戶用普通話問，你都用廣東話答。"
             elif lang == "nan":
-                system += " 全程用台語漢字，不要改回普通話或英文。"
+                system += " 全程用台灣口語台語漢字，毋通改轉普通話抑是英文。用戶用普通話問，你嘛用台語答。"
         if offline_preface:
             system += (
                 f" You are offline. Begin the reply with exactly this sentence, then answer only from the supplied excerpts: "
