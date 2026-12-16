@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 from knowledge import Knowledge, format_as_of, offline_preface
+from knowledge_agent import QUOTE_TARGETS
 
 
 class KnowledgeTests(unittest.TestCase):
@@ -51,6 +52,13 @@ class KnowledgeTests(unittest.TestCase):
         self.assertIn("尚未上市", spacex)
         market = self.store.quote_speech("請查一下今天的股市", "zh")
         self.assertIn("20000", market.replace(",", ""))
+
+    def test_spacex_and_anthropic_are_listed_quotes(self):
+        targets = {item["name"]: item for item in QUOTE_TARGETS}
+        self.assertEqual(targets["SpaceX"]["symbol"], "SPCX")
+        self.assertEqual(targets["SpaceX"]["kind"], "stock")
+        self.assertEqual(targets["Anthropic"]["symbol"], "ANT")
+        self.assertEqual(targets["Anthropic"]["kind"], "stock")
 
     def test_weather_rag_mentions_version(self):
         self.store.replace_category("weather", [{

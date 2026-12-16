@@ -449,6 +449,10 @@ class Speech:
 
 
 NEWS = re.compile(r"新聞|頭條|快訊|時事|最新消息|有什麼消息|最近.{0,8}消息|台積電|\b(?:news|headlines?)\b", re.I)
+# Asking why a price moved is a news lookup, not a quote or a guess.
+WHY_MOVE = re.compile(
+    r"(?:為什麼|為何|怎麼會|原因).{0,6}(?:跌|漲|上漲|下跌|大跌|大漲)|(?:跌|漲|上漲|下跌).{0,4}原因"
+    r"|\bwhy\b.{0,30}\b(?:fall|fell|drop|dropped|rise|rose|up|down)\b", re.I)
 STOCK = re.compile(
     r"股價|股市|股票|報價|市值|收盤|開盤|"
     r"\b(?:stock(?:\s+price)?|share\s+price|ticker|market\s+cap)\b",

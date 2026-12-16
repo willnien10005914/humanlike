@@ -527,7 +527,7 @@ async def refresh_travel(http, store: Knowledge, stamp: str):
     return len(rows)
 
 
-# Public prices plus two private companies. Aliases are what 小安 matches in speech.
+# Public prices. Aliases are what 小廣同學 matches in speech.
 QUOTE_TARGETS = (
     {"name": "台灣加權指數", "symbol": "^TWII", "stooq": "^twii", "kind": "index",
      "aliases": ["台灣股市", "台股", "加權指數", "台灣加權", "台灣"]},
@@ -549,10 +549,10 @@ QUOTE_TARGETS = (
      "aliases": ["Intel", "英特爾", "INTC"]},
     {"name": "AMD", "symbol": "AMD", "stooq": "amd.us", "kind": "stock",
      "aliases": ["AMD", "超微"]},
-    {"name": "SpaceX", "symbol": "", "kind": "private",
-     "aliases": ["SpaceX", "Space X", "太空探索"]},
-    {"name": "Anthropic", "symbol": "", "kind": "private",
-     "aliases": ["Anthropic", "antrophic", "Antrophic"]},
+    {"name": "SpaceX", "symbol": "SPCX", "stooq": "spcx.us", "kind": "stock",
+     "aliases": ["SpaceX", "Space X", "SPCX", "太空探索"]},
+    {"name": "Anthropic", "symbol": "ANT", "stooq": "ant.us", "kind": "stock",
+     "aliases": ["Anthropic", "antrophic", "Antrophic", "ANT"]},
 )
 
 
@@ -593,7 +593,7 @@ async def _stooq_quote(http, symbol):
 
 
 async def refresh_quotes(http, store: Knowledge, stamp: str):
-    """Cache index levels and large-cap prices. Private firms are stored as not listed."""
+    """Cache index levels and large-cap prices."""
     rows = []
     for item in QUOTE_TARGETS:
         price = None

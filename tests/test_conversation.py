@@ -15,7 +15,7 @@ from conversation import (
     mostly_cjk, polish, requested_language,
     split_phrase, strip_language_request, switch_only, switch_question, wants_media_stop, wants_stop,
 )
-from engines import FILLERS, PROMPTS, STOCK, VOICES, Clip, Offline, Recognized, Voice, news_topic, stock_query
+from engines import FILLERS, PROMPTS, STOCK, VOICES, WHY_MOVE, Clip, Offline, Recognized, Voice, news_topic, stock_query
 from knowledge import Knowledge
 from memory import Memory, friend_name, introduction
 
@@ -242,6 +242,12 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(seen[0][0], "news")
         await self.say("小廣同學，幫我查台積電的新聞。")
         self.assertIn("news", [kind for kind, _ in seen[1:]])
+        # Why a price moved is a news lookup, even after a quote question.
+        self.assertTrue(WHY_MOVE.search("輝達為什麼跌？"))
+        seen.clear()
+        await self.say("小廣同學，輝達股價為什麼跌？")
+        self.assertEqual(seen[0][0], "news")
+        self.assertIn("輝達", seen[0][1])
 
     async def test_stock_uses_knowledge_when_web_has_no_price(self):
         self.knowledge.replace_category("quote", [{
@@ -606,6 +612,9 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         # Talking to family nearby is an aside, not addressed to 小廣同學.
         self.assertTrue(NAMED_CHATTER.match("媽，我等一下就下去吃飯。"))
         self.assertTrue(NAMED_CHATTER.match("爸，你先吃。"))
+        self.assertTrue(NAMED_CHATTER.match("媽我等一下就下去吃飯。"))
+        self.assertTrue(NAMED_CHATTER.match("Mom, I will eat later."))
+        self.assertFalse(NAMED_CHATTER.match("媽祖廟在哪裡？"))
         self.assertFalse(NAMED_CHATTER.match("小廣同學，今天台北天氣如何？"))
         self.assertEqual(split_phrase("你好啊。剩餘"), ("", "你好啊。剩餘"))
         self.assertEqual(split_phrase("今天很開心。接下來"), ("今天很開心。", "接下來"))
