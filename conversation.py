@@ -126,7 +126,7 @@ SEARCH = re.compile(r"上網|網路上|搜尋|幫我查|查一下|查一查|今�
 COMPACT = re.compile(r"[\W_]+")
 UNCLEAR_GAP_SECONDS = 5
 PUNCT = re.compile(r"[。！？!?；;\n]|\.(?=\s)")
-NAMED_CHATTER = re.compile(r"^(?:(?:請問|你好)[，,\s]*)?(?:[\u3400-\u9fff]{1,3}(?:先生|小姐|女士|同學|老師)|爸爸|媽媽|老公|老婆|"
+NAMED_CHATTER = re.compile(r"^(?!小[廣光]同學)(?:(?:請問|你好)[，,\s]*)?(?:[\u3400-\u9fff]{1,3}(?:先生|小姐|女士|同學|老師)|爸爸|媽媽|爸|媽|阿公|阿嬤|老公|老婆|"
                            r"(?:(?:hi|hey|dear)\s+)?(?:Mr|Mrs|Ms|Dr)\.?\s+\w+)\s*[,，、:：]", re.I)
 DIRECT_REQUEST = re.compile(r"^(?:請問|請你|麻煩你|可以請你|能不能請你|幫我(?:查|搜尋)|"
                             r"(?:could you|can you|would you|please (?:tell|help|explain|look up))\b)", re.I)

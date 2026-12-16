@@ -10,6 +10,7 @@ import numpy as np
 
 import attention
 from conversation import (
+    NAMED_CHATTER,
     Conversation, DATE_ASK, addressed_text, calendar_reply, confirmed_weather_place, is_affirmation,
     mostly_cjk, polish, requested_language,
     split_phrase, strip_language_request, switch_only, switch_question, wants_media_stop, wants_stop,
@@ -602,6 +603,10 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(addressed_text("小光同學，幫我查一下台北天氣。"), (True, "幫我查一下台北天氣。"))
         self.assertEqual(addressed_text("小安，幫我查一下台北天氣。"), (False, "小安，幫我查一下台北天氣。"))
         self.assertEqual(addressed_text("他說小廣同學，你覺得呢"), (False, "他說小廣同學，你覺得呢"))
+        # Talking to family nearby is an aside, not addressed to 小廣同學.
+        self.assertTrue(NAMED_CHATTER.match("媽，我等一下就下去吃飯。"))
+        self.assertTrue(NAMED_CHATTER.match("爸，你先吃。"))
+        self.assertFalse(NAMED_CHATTER.match("小廣同學，今天台北天氣如何？"))
         self.assertEqual(split_phrase("你好啊。剩餘"), ("", "你好啊。剩餘"))
         self.assertEqual(split_phrase("今天很開心。接下來"), ("今天很開心。", "接下來"))
         self.assertTrue(wants_stop("請停止"))
