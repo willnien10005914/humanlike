@@ -449,6 +449,10 @@ class Speech:
 
 
 NEWS = re.compile(r"新聞|頭條|快訊|時事|最新消息|有什麼消息|最近.{0,8}消息|台積電|\b(?:news|headlines?)\b", re.I)
+# Asking why a price moved is a news lookup, not a quote or a guess.
+WHY_MOVE = re.compile(
+    r"(?:為什麼|為何|怎麼會|原因).{0,6}(?:跌|漲|上漲|下跌|大跌|大漲)|(?:跌|漲|上漲|下跌).{0,4}原因"
+    r"|\bwhy\b.{0,30}\b(?:fall|fell|drop|dropped|rise|rose|up|down)\b", re.I)
 STOCK = re.compile(
     r"股價|股市|股票|報價|市值|收盤|開盤|"
     r"\b(?:stock(?:\s+price)?|share\s+price|ticker|market\s+cap)\b",
@@ -644,10 +648,13 @@ def weather_report(info, lang):
         "weekend": {"zh": "這週末", "yue": "今個週末", "nan": "這週末", "en": "this weekend"},
     }[when if when in {"current", "tomorrow", "weekend"} else "current"][lang]
     chance = info.get("rain_chance")
+    high, low = info.get("high"), info.get("low")
     if lang == "en":
         rain = f", {rain_mm:.1f} millimeters" if raining and rain_mm >= 0.1 else ""
         dry = "" if raining else ", no rain"
-        extra = f", about {int(chance)}% chance of rain" if chance is not None and when != "current" else ""
+        extra = f", about {int(chance)}% chance of rain" if chance is not None else ""
+        if high is not None and low is not None:
+            extra += f", high {int(round(float(high)))}, low {int(round(float(low)))}"
         outing = " Good for going out." if when == "weekend" and not raining and (chance or 0) < 40 else ""
         return f"{place} {label} is {temp} degrees and {sky}{dry}{rain}{extra}.{outing}".replace("..", ".")
     amount = f"{rain_mm:.1f}"
@@ -674,8 +681,10 @@ def weather_report(info, lang):
     extra = ""
     if when == "current" and raining and rain_mm >= 0.1:
         extra = f"，降雨量 {amount} 毫米"
-    elif chance is not None and when != "current":
+    elif chance is not None:
         extra = f"，降雨機率約 {int(chance)}%"
+    if high is not None and low is not None:
+        extra += f"，最高 {int(round(float(high)))} 度、最低 {int(round(float(low)))} 度"
     outing = "大致適合出去走走。" if when == "weekend" and not raining and (chance or 0) < 40 else (
         "外出記得帶雨具。" if when == "weekend" and (raining or (chance or 0) >= 40) else "")
     return f"{place}{label} {temp} 度，{sky}{dry}{extra}。{outing}"
@@ -760,10 +769,10 @@ class Brain:
                 "latitude": found["latitude"], "longitude": found["longitude"],
                 "timezone": "auto",
             }
-            if when in {"tomorrow", "weekend"}:
-                params["daily"] = "weather_code,temperature_2m_max,precipitation_probability_max,precipitation_sum"
-                params["forecast_days"] = 7
-            else:
+            params["daily"] = ("weather_code,temperature_2m_max,temperature_2m_min,"
+                               "precipitation_probability_max,precipitation_sum")
+            params["forecast_days"] = 7
+            if when not in {"tomorrow", "weekend"}:
                 params["current"] = "temperature_2m,precipitation,weather_code"
             async with self.http.get(
                 "https://api.open-meteo.com/v1/forecast", params=params, timeout=timeout,
@@ -784,6 +793,7 @@ class Brain:
                                if date_cls.fromisoformat(day).weekday() >= 5][:2] or [0]
                 codes = daily.get("weather_code") or []
                 temps = daily.get("temperature_2m_max") or []
+                lows = daily.get("temperature_2m_min") or []
                 chances = daily.get("precipitation_probability_max") or []
                 rains = daily.get("precipitation_sum") or []
                 pick = indexes[0]
@@ -794,14 +804,23 @@ class Brain:
                     "precipitation": rains[pick] if pick < len(rains) else 0,
                     "code": codes[pick] if pick < len(codes) else 0,
                     "rain_chance": chances[pick] if pick < len(chances) else None,
+                    "high": temps[pick] if pick < len(temps) else None,
+                    "low": lows[pick] if pick < len(lows) else None,
                 }
             current = payload["current"]
+            daily = payload.get("daily") or {}
+            def first(key):
+                values = daily.get(key) or []
+                return values[0] if values else None
             return {
                 "place": place,
                 "when": "current",
                 "temperature": current["temperature_2m"],
                 "precipitation": current.get("precipitation") or 0,
                 "code": current.get("weather_code") or 0,
+                "rain_chance": first("precipitation_probability_max"),
+                "high": first("temperature_2m_max"),
+                "low": first("temperature_2m_min"),
             }
         except (aiohttp.ClientError, TimeoutError, ValueError, KeyError) as exc:
             raise Offline(type(exc).__name__) from exc
@@ -869,9 +888,9 @@ class Brain:
                     "Do not end a sentence with 哦, 喔, or 噢."
                 )
             elif lang == "yue":
-                system += " 全程用廣東話，不要改回普通話或英文。"
+                system += " 全程用香港口語廣東話，唔好改返普通話或者英文。用戶用普通話問，你都用廣東話答。"
             elif lang == "nan":
-                system += " 全程用台語漢字，不要改回普通話或英文。"
+                system += " 全程用台灣口語台語漢字，毋通改轉普通話抑是英文。用戶用普通話問，你嘛用台語答。"
         if offline_preface:
             system += (
                 f" You are offline. Begin the reply with exactly this sentence, then answer only from the supplied excerpts: "

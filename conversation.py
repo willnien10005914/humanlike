@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import contextlib
 import logging
 import os
@@ -13,7 +14,7 @@ from zhconv import convert
 from attention import IGNORED_EVENTS, MIN_ENROLL_SECONDS, NOISY_EVENTS, Profile, decide, MIXED, LOW
 from orchestra import Orchestra
 from engines import (
-    INPUT_RATE, NEWS, RUNTIME_DIR, STOCK, STYLES, VAD_SILENCE, Offline, new_vad, news_topic,
+    INPUT_RATE, NEWS, RUNTIME_DIR, STOCK, STYLES, VAD_SILENCE, WHY_MOVE, Offline, new_vad, news_topic,
     stock_query,
     weather_intent, weather_place, weather_report, weather_when,
 )
@@ -104,16 +105,16 @@ SLEEP = re.compile(
     r"旁聽|停止對話|不在跟你說話|(?:們)?(?:在|要|先)?跟別人(?:說話|聊天))"
     r"(?:吧|喔|啦|啊|囉|好嗎)?(?:我們?(?:在|要|先)?跟別人(?:聊天|說話))?|"
     r"(?:please)?(?:gotosleep|stoplistening|takeabreak|holdon|stayquiet|dontreply))$", re.I)
-YUE = re.compile(r"(?:廣東話|粵語|廣州話)|\b(?:in|speak|use|switch to) Cantonese\b", re.I)
-NAN = re.compile(r"(?:台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話)|\b(?:taiwanese|hokkien|minnan|min nan)\b", re.I)
+YUE = re.compile(r"(?:廣東話|粵語|廣州話)|\b(?:in|speak|use|switch(?:\s+to)?|change(?:\s+to)?|reply in|answer in) Cantonese\b", re.I)
+NAN = re.compile(r"(?:台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話)|\b(?:taiwanese|hokkien|minnan|min nan)\b", re.I)
 REFUSE_YUE = re.compile(r"(?:不要|別再|別|唔好|唔使|停止).{0,8}(?:廣東話|粵語|廣州話)")
-REFUSE_NAN = re.compile(r"(?:不要|別再|別|唔好|唔使|停止).{0,8}(?:台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話)")
+REFUSE_NAN = re.compile(r"(?:不要|別再|別|唔好|唔使|停止).{0,8}(?:台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話)")
 REFUSE_LANG = re.compile(
     r"(?:不要|別再|別|唔好|唔使|停止).{0,4}?"
-    r"(?:廣東話|粵語|廣州話|台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|英文|英語|國語|普通話|中文|華語)"
+    r"(?:廣東話|粵語|廣州話|台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話|英文|英語|國語|普通話|中文|華語)"
 )
-ZH = re.compile(r"中文|國語|普通話|華語|\b(?:in|speak|use|switch to) (?:Mandarin|Chinese)\b", re.I)
-SWITCH_VERB = re.compile(r"用|講|說|轉|換|改|切|答|回|speak|switch|use|reply|answer|respond", re.I)
+ZH = re.compile(r"中文|國語|普通話|華語|\b(?:in|speak|use|switch(?:\s+to)?|change(?:\s+to)?|reply in|answer in) (?:traditional\s+)?(?:Mandarin|Chinese)\b", re.I)
+SWITCH_VERB = re.compile(r"用|講|說|轉|換|改|切|答|回|聽|模式|speak|switch|change|use|reply|answer|respond", re.I)
 TRAVEL = re.compile(r"旅遊|旅行|旅[行遊]景點|去哪[裡裏]玩|去邊度玩|\b(?:travel\w*|trip|vacation|holiday|destinations?)\b", re.I)
 MORE = re.compile(r"^(?:好(?:的|呀|啊)?|可以|要|想聽|想|講吧|請?繼續(?:說|講)?|再說一點|說來聽聽|"
                   r"有咩補充|講多啲|yes|sure|goon|tellmemore|more|continue|ok(?:ay)?)$", re.I)
@@ -126,8 +127,12 @@ SEARCH = re.compile(r"上網|網路上|搜尋|幫我查|查一下|查一查|今�
 COMPACT = re.compile(r"[\W_]+")
 UNCLEAR_GAP_SECONDS = 5
 PUNCT = re.compile(r"[。！？!?；;\n]|\.(?=\s)")
-NAMED_CHATTER = re.compile(r"^(?:(?:請問|你好)[，,\s]*)?(?:[\u3400-\u9fff]{1,3}(?:先生|小姐|女士|同學|老師)|爸爸|媽媽|老公|老婆|"
-                           r"(?:(?:hi|hey|dear)\s+)?(?:Mr|Mrs|Ms|Dr)\.?\s+\w+)\s*[,，、:：]", re.I)
+NAMED_CHATTER = re.compile(
+    r"^(?!小[廣光]同學)(?:(?:請問|你好)[，,\s]*)?(?:"
+    r"(?:[\u3400-\u9fff]{1,3}(?:先生|小姐|女士|同學|老師)|爸爸|媽媽|阿公|阿嬤|老公|老婆)\s*[,，、:：]"
+    r"|(?:爸|媽)(?:\s*[,，、:：]|(?=[我你妳他她先等要就媽爸]))"
+    r"|(?:(?:hi|hey|dear)\s+)?(?:Mr|Mrs|Ms|Dr)\.?\s+\w+\s*[,，、:：]"
+    r"|(?:Mom|Mum|Dad)\s*[,，、:：])", re.I)
 DIRECT_REQUEST = re.compile(r"^(?:請問|請你|麻煩你|可以請你|能不能請你|幫我(?:查|搜尋)|"
                             r"(?:could you|can you|would you|please (?:tell|help|explain|look up))\b)", re.I)
 MODES = ("wake", "semantic", "direct")
@@ -189,6 +194,16 @@ def millis(since):
 
 def requested_language(text):
     """Choose an explicit language request. Mandarin wins when it and another language are both asked for."""
+    # A bare language name after the wake word is also a switch:「小廣同學，台語」.
+    _, bare = addressed_text(text or "")
+    if re.fullmatch(r"(?:請)?(?:台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話)(?:模式)?[。！!？?\s]*", bare):
+        return "nan"
+    if re.fullmatch(r"(?:請)?(?:廣東話|粵語|廣州話)[。！!？?\s]*", bare):
+        return "yue"
+    if re.fullmatch(r"(?:請)?(?:中文|國語|普通話|華語)[。！!？?\s]*", bare):
+        return "zh"
+    if re.fullmatch(r"(?:請)?(?:英文|英語)[。！!？?\s]*", bare):
+        return "en"
     verb = bool(SWITCH_VERB.search(text)) or bool(re.search(r"會.{0,4}(?:說|講)?.{0,4}(?:台語|臺語|台灣話|臺灣話|閩南)", text))
     if not verb:
         return None
@@ -343,6 +358,10 @@ def clock_reply(lang="zh"):
         return now.strftime("It's %I:%M %p in Taipei.").replace(" 0", " ", 1)
     period = "凌晨" if hour < 5 else "早上" if hour < 12 else "中午" if hour < 14 else "下午" if hour < 18 else "晚上"
     h12 = hour if 1 <= hour <= 12 else (12 if hour in (0, 12) else hour - 12)
+    if lang == "yue":
+        return f"而家係{period}{h12}點{minute}分。" if minute else f"而家係{period}{h12}點正。"
+    if lang == "nan":
+        return f"這馬是{period}{h12}點{minute}分。" if minute else f"這馬是{period}{h12}點正。"
     if minute == 0:
         return f"現在是{period}{h12}點整。"
     return f"現在是{period}{h12}點{minute}分。"
@@ -369,11 +388,12 @@ def calendar_reply(text, lang="zh"):
             return now.strftime("Today is %B %d.")
         return f"Today is {weekday}, {now.strftime('%B %d')}."
     date_line = f"{now.month}月{now.day}號"
+    today = {"zh": "今天是", "yue": "今日係", "nan": "今仔日是"}[lang if lang in ("yue", "nan") else "zh"]
     if want_weekday and not want_date:
-        return f"今天是{weekday}。"
+        return f"{today}{weekday}。"
     if want_date and not want_weekday:
-        return f"今天是{date_line}。"
-    return f"今天是{weekday}，{date_line}。"
+        return f"{today}{date_line}。"
+    return f"{today}{weekday}，{date_line}。"
 
 
 def strip_language_request(text):
@@ -382,7 +402,7 @@ def strip_language_request(text):
         return ""
     cleaned = text
     cleaned = re.sub(
-        r"\b(?:please\s+)?(?:reply|answer|respond)\s+in\s+english\b",
+        r"\b(?:please\s+)?(?:reply|answer|respond|speak|switch|change)(?:\s+to|\s+in)?\s+(?:traditional\s+)?(?:english|mandarin|chinese|cantonese|taiwanese|hokkien)\b",
         " ",
         cleaned,
         flags=re.I,
@@ -391,9 +411,9 @@ def strip_language_request(text):
     cleaned = re.sub(
         r"(?:那你|那麼|那|請你|請|麻煩|可以)?"
         r"(?:再)?"
-        r"(?:講回|改回|換回|切回|改成|換成|切成|改用|換用|講返|說回|用|講|說|轉|換|改|切)"
-        r"(?:回|成|成用|返)?"
-        r"(?:廣東話|粵語|廣州話|普通話|國語|中文|華文|華語|英文|英語|台語|臺語|台灣話|臺灣話|閩南語|閩南話|"
+        r"(?:講回|改回|換回|切回|改成|換成|切成|改做|換做|切做|轉做|改用|換用|講返|說回|用|講|說|轉|換|改|切)"
+        r"(?:回|成|成用|做|返)?"
+        r"(?:廣東話|粵語|廣州話|普通話|國語|中文|華文|華語|英文|英語|台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|"
         r"(?:in|speak|use|switch to)\s+(?:Mandarin|Chinese|English|Cantonese|Taiwanese|Hokkien))",
         " ",
         cleaned,
@@ -475,15 +495,16 @@ def polish(line, lang):
 
 
 def switch_only(text):
+    _, text = addressed_text(text or "")
     rest = strip_language_request(text)
     rest = re.sub(
-        r"請|麻煩|幫我|你|妳|以後|接下來|現在|可以|能不能|可不可以|不要|別再|別|唔好|唔該|唔使|停止|再|"
+        r"請|麻煩|幫我|我|你|妳|以後|接下來|現在|可以|能不能|可不可以|不要|別再|別|唔好|唔該|唔使|停止|再|"
         r"回答|回覆|切換到|切換|改成|廣東話|廣州話|普通話|國語|中文|英文|英語|粵語|會|"
-        r"台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|"
-        r"用|講|說|轉|換|改|切|返|回|來|"
+        r"台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話|"
+        r"用|講|說|轉|換|改|切|返|回|來|聽|模式|要|"
         r"廣東話|粵語|廣州話|中文|國語|普通話|華語|英文|英語|"
-        r"台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|"
-        r"mandarin|english|cantonese|taiwanese|hokkien|minnan|min nan|speak|switch|use|reply|answer|respond|please|in|吧|啊|呀|嗎|呢|了|喔|啦|好嗎|一下|"
+        r"台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話|"
+        r"mandarin|english|cantonese|taiwanese|hokkien|minnan|min nan|traditional|speak|switch|change|use|reply|answer|respond|please|in|做|吧|啊|呀|嗎|呢|了|喔|啦|好嗎|一下|"
         r"那|然後|接著|並且|而且|跟我|問一下|告訴我|請問|到|至|為|個|給|聽|\bto\b",
         "", rest, flags=re.I)
     return not COMPACT.sub("", rest)
@@ -504,6 +525,7 @@ def switch_question(text):
     """
     if not text or not requested_language(text) or switch_only(text):
         return ""
+    _, text = addressed_text(text)
     rest = strip_language_request(text).strip(" ，,。.!！？?、")
     if not rest or is_followup_only(rest):
         return ""
@@ -531,6 +553,43 @@ def addressed_text(text):
     return bool(match), text[match.end():].strip() if match else text
 
 
+# STT homophones heard in the 2026-12-16 voice test. Each fix is gated on
+# context so ordinary sentences keep their words:「微達」only becomes「輝達」
+# and "space act" only becomes SpaceX (SPCX) next to stock talk, and
+# 「蓋成中文」only becomes「改成中文」in switch-command
+# position (utterance start / after a clause break, optional 請/幫我/我要…,
+# and nothing but a particle, 回答/模式, a clause break or the end after the
+# language name) —「蓋成中文學校」or「招牌蓋成中文」stay untouched.
+_STOCK_CONTEXT = re.compile(
+    r"股價|股票|股市|報價|市值|收盤|開盤|漲|跌|\bnvda\b|\bnvidia\b|stock|share price|ticker|market cap", re.I)
+# "SpaceX" misheard as "space act"/"spaceact". ASCII-letter lookarounds (not
+# \b, which fails between Latin and CJK) allow「space act股價」while keeping
+# "workspace act" and "space action" intact.
+_SPACE_ACT = re.compile(r"(?<![A-Za-z])space[\s\-_]*acts?(?![A-Za-z])", re.I)
+_COMMAND_HEAD = r"(^|[，,、：:\s])((?:請你|請|麻煩你|麻煩|幫我|我要|我想|那你|那|再|然後|你|妳)?)\s*"
+_SWITCH_TAIL = (
+    r"(?=$|[。！!？?\s]*$|[，,、；;：:]|(?:回答|回覆|模式)"
+    r"|(?:吧|啊|呀|喔|啦|好嗎)(?:[。！!？?\s]|$))"
+)
+_TAIWANESE_MISHEARD = re.compile(
+    _COMMAND_HEAD + r"(?:竊[臺台][宇語魚]|切[臺台]宇)" + _SWITCH_TAIL)
+_GAI_SWITCH = re.compile(
+    _COMMAND_HEAD + r"蓋成(中文|國語|普通話|華語|英文|英語|台語|臺語|廣東話|粵語)" + _SWITCH_TAIL)
+
+
+def correct_homophones(text):
+    """Fix known STT homophones in a spoken utterance, context permitting."""
+    if not text:
+        return text
+    if _STOCK_CONTEXT.search(text):
+        # (?!到) keeps a name arriving somewhere (「微達到機場」) intact.
+        text = re.sub(r"微達(?!到)", "輝達", text)
+        text = _SPACE_ACT.sub("SpaceX", text)
+    text = _TAIWANESE_MISHEARD.sub(r"\1\2切台語", text)
+    text = _GAI_SWITCH.sub(r"\1\2改成\3", text)
+    return text
+
+
 def split_phrase(buffer):
     for stop in PUNCT.finditer(buffer):
         if stop.end() >= 5:
@@ -549,10 +608,25 @@ def split_phrase(buffer):
     return "", buffer
 
 
+_DIALECT_MARKERS = {
+    "yue": re.compile(r"喺|嘅|唔|咗|佢|我哋|冇|咩|邊度|而家|係|同你|傾偈|搵|俾|啲"),
+    "nan": re.compile(r"這馬|今仔日|無|欲|會當|佇|咧|佮|阮|伊|閣|毋|袂|啥物|佗|真|嘛|著"),
+}
+_MANDARIN_MARKERS = re.compile(r"的|了|是在|不是|沒有|什麼|怎麼|可以|現在|今天|我們|你想|我可以|幫你")
+
+
+def looks_like_mandarin(text, lang):
+    """True when a yue/nan model reply slipped back into Mandarin."""
+    if lang not in _DIALECT_MARKERS or not text:
+        return False
+    return bool(_MANDARIN_MARKERS.search(text)) and not _DIALECT_MARKERS[lang].search(text)
+
+
 class Conversation:
     def __init__(self, socket, speech, brain, voice, *, vad=None, prefs=None, memory=None, knowledge=None):
         self.socket, self.speech, self.brain = socket, speech, brain
-        self.voice, self.language = voice, "zh"
+        self.preferred_voice = voice if voice in ("male", "female") else "female"
+        self.voice, self.language = self.preferred_voice, "zh"
         self.style, self.speed, self.mode = "polite", 1.0, "wake"
         self.vad = vad if vad is not None else new_vad()
         self.state = ""
@@ -594,6 +668,10 @@ class Conversation:
         self.audio_until = 0.
         self.profile = Profile()
         self.last_unclear = 0.
+        self._last_answered_key = ""
+        self._last_answered_at = 0.
+        self._last_audio_key = b""
+        self._last_audio_at = 0.
         self.recent = {}
         self.active_until = 0.
         self.in_speech = False
@@ -617,7 +695,8 @@ class Conversation:
 
     def configure(self, data):
         if data.get("voice") in ("male", "female"):
-            self.voice = data["voice"]
+            self.preferred_voice = data["voice"]
+            self.voice = "male" if self.language in SINGLE_SPEAKER_LANGS else self.preferred_voice
         if isinstance(data.get("style"), str) and data["style"] in STYLES:
             self.style = data["style"]
         speed = data.get("speed")
@@ -627,7 +706,7 @@ class Conversation:
             self.mode = data["mode"]
         if isinstance(data.get("fillers"), bool):
             self.use_fillers = data["fillers"]
-        # Single-speaker TTS cannot honour female; keep the preference on male.
+        # Single-speaker TTS cannot honour female yet; keep the preference for zh/en.
         if self.language in SINGLE_SPEAKER_LANGS:
             self.voice = "male"
 
@@ -636,17 +715,34 @@ class Conversation:
         previous = self.language
         self.language = lang
         locked = lang in SINGLE_SPEAKER_LANGS
-        changed_voice = False
-        if locked and self.voice != "male":
-            self.voice = "male"
-            changed_voice = True
-            await self.emit("voice", value="male")
+        effective = "male" if locked else self.preferred_voice
+        changed_voice = self.voice != effective
+        self.voice = effective
+        if changed_voice:
+            await self.emit("voice", value=effective)
         if remind and locked and (previous != lang or changed_voice):
             await self.emit("notice", text=VOICE_LOCK_NOTICE[lang], kind="info")
         return changed_voice
 
     def active(self):
         return time.monotonic() < self.active_until
+
+    def _duplicate_turn(self, text):
+        """Same sentence re-delivered within seconds (VAD/recognition restart) is one turn."""
+        key = COMPACT.sub("", text or "").lower()
+        if requested_language(text or ""):
+            # Repeating a switch command must re-apply/ack it, never be swallowed.
+            self._last_answered_key, self._last_answered_at = key, time.monotonic()
+            return False
+        if len(key) < 4 or re.search(r"再|又|again|another|more", text or "", re.I):
+            # 「再講一個笑話」is an intentional repeat, not a re-delivery.
+            self._last_answered_key, self._last_answered_at = key, time.monotonic()
+            return False
+        now = time.monotonic()
+        if key == self._last_answered_key and now - self._last_answered_at < 8:
+            return True
+        self._last_answered_key, self._last_answered_at = key, now
+        return False
 
     async def emit(self, typ, **data):
         await self.socket.send_json({"type": typ, **data})
@@ -740,12 +836,14 @@ class Conversation:
     async def control(self, data):
         typ = data.get("type")
         if typ == "voice" and data.get("value") in ("male", "female"):
+            self.preferred_voice = data["value"]
             if self.language in SINGLE_SPEAKER_LANGS and data["value"] != "male":
                 self.voice = "male"
                 await self.emit("voice", value="male")
                 await self.emit("notice", text=VOICE_LOCK_NOTICE[self.language], kind="info")
             else:
                 self.voice = data["value"]
+                await self.emit("voice", value=self.voice)
         elif typ == "settings":
             self.configure(data)
             await self.emit("applied", style=self.style, speed=self.speed, mode=self.mode,
@@ -847,6 +945,11 @@ class Conversation:
 
     async def begin_utterance(self, samples):
         """One completed utterance, one epoch, one task. Older work is cancelled first."""
+        audio_key = hashlib.sha1(samples.tobytes()).digest() if hasattr(samples, "tobytes") else b""
+        now = time.monotonic()
+        if audio_key and audio_key == self._last_audio_key and now - self._last_audio_at < 8:
+            return
+        self._last_audio_key, self._last_audio_at = audio_key, now
         if self.task and not self.task.done():
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1022,7 +1125,9 @@ class Conversation:
         await self.emit("end_audio", turn=self.epoch)
 
     def command_lang(self, text, lang):
-        return "zh" if re.search(r"[\u3400-\u9fff]", text) else lang
+        # The selected reply language wins; a Mandarin command must not flip
+        # a Taiwanese/Cantonese session back to Mandarin.
+        return lang
 
     def launch_fetch(self, plan, speak, kind):
         """Download in a background task. It must outlive this spoken turn."""
@@ -1292,7 +1397,7 @@ class Conversation:
         follow = self.news_query and (
             (self.news_waiting and MORE.fullmatch(compact))
             or UPDATE.search(text) or (NEWS.search(text) and topic and news_topic(text).lower() == topic.lower()))
-        kind = ("quote" if STOCK.search(text) else "news" if NEWS.search(text) or follow
+        kind = ("news" if WHY_MOVE.search(text) else "quote" if STOCK.search(text) else "news" if NEWS.search(text) or follow
                 else "travel" if TRAVEL.search(text) else "search" if SEARCH.search(text) else None)
         if quick:
             kind = None
@@ -1373,6 +1478,25 @@ class Conversation:
             await self.speak_joke(voice, lang, speed)
             return
         movie_line = self.knowledge.movie_speech(text, lang)
+        movie_trending = bool(re.search(
+            r"(?:最火紅|最紅|最熱門|最賣座|票房最高|熱門).{0,6}(?:電影|片)|"
+            r"(?:電影|片).{0,6}(?:最火紅|最紅|最熱門|最賣座|票房最高)|"
+            r"\b(?:most popular|hottest|top[- ]grossing|biggest) (?:movie|film)\b",
+            text or "", re.I))
+        if movie_trending and not movie_line and not quick:
+            # No cache line names an actual movie: search the web, and if that
+            # fails say so with today's date instead of inventing a title.
+            if getattr(self.brain, "search_url", ""):
+                kind = "search"
+            else:
+                today = time.strftime("%Y-%m-%d")
+                quick = {
+                    "zh": f"我今天（{today}）上網查不到目前最火紅的電影，不敢亂猜片名。",
+                    "yue": f"我今日（{today}）上網查唔到而家最紅嘅電影，唔敢亂估戲名。",
+                    "nan": f"我今仔日（{today}）上網揣無這馬上紅的電影，毋敢烏白猜片名。",
+                    "en": f"I could not find today's ({today}) most popular movie online, so I will not guess a title.",
+                }[lang]
+                kind = None
         if movie_line:
             quick = movie_line
             kind = None
@@ -1453,6 +1577,8 @@ class Conversation:
                          "en": f"I couldn't find the weather for {place}."}[lang]
         elif kind in ("news", "quote") or (kind == "search" and self.brain.search_url):
             query = stock_query(text) if kind == "quote" else (self.news_query if follow else text)
+            if kind == "news" and WHY_MOVE.search(text) and previous and len(COMPACT.sub("", text)) <= 8:
+                query = f"{previous} {text}"
             if kind == "news":
                 await self.stop_research()
             await self.status("searching")
@@ -1502,6 +1628,14 @@ class Conversation:
                     }]
         elif kind == "search":
             results = []
+        if movie_trending and kind == "search" and not results and not quick:
+            today = time.strftime("%Y-%m-%d")
+            quick = {
+                "zh": f"我今天（{today}）上網查不到目前最火紅的電影，不敢亂猜片名。",
+                "yue": f"我今日（{today}）上網查唔到而家最紅嘅電影，唔敢亂估戲名。",
+                "nan": f"我今仔日（{today}）上網揣無這馬上紅的電影，毋敢烏白猜片名。",
+                "en": f"I could not find today's ({today}) most popular movie online, so I will not guess a title.",
+            }[lang]
         elif kind == "travel" and not quick:
             cached = self.knowledge.offline_answer(text, lang, kind="travel")
             # Travel turns do not call the live web; enrich the LLM with the cached itinerary.
@@ -1550,6 +1684,14 @@ class Conversation:
                 "Reply in spoken English only. Do not use any Chinese characters. "
                 f"The user said: {text}"
             )
+        elif lang == "yue":
+            user["content"] = (
+                "用香港口語廣東話回答，唔好用普通話。用戶講：" + text
+            )
+        elif lang == "nan":
+            user["content"] = (
+                "用台灣口語台語漢字回答，毋通講普通話。用戶講：" + text
+            )
         epoch = self.epoch
 
         async def generate():
@@ -1581,16 +1723,19 @@ class Conversation:
                     yield token
 
             source = read_stream()
-            if lang == "en" and not quick:
+            if lang in ("en", "yue", "nan") and not quick:
                 preview = ""
                 async for token in source:
                     preview += token.replace("\ufffd", "")
                     if re.search(r"[.!?。！？]", preview) or len(preview) >= 48:
                         break
-                if mostly_cjk(preview):
-                    user["content"] = (
-                        "Answer in English only. No Chinese characters. The user said: " + text
-                    )
+                wrong_language = mostly_cjk(preview) if lang == "en" else looks_like_mandarin(preview, lang)
+                if wrong_language:
+                    user["content"] = {
+                        "en": "Answer in English only. No Chinese characters. The user said: " + text,
+                        "yue": "頭先答錯語言。而家全程用香港口語廣東話重新回答，唔好用普通話。用戶講：" + text,
+                        "nan": "頭先答錯語言。這馬全程用台灣口語台語漢字重新回答，毋通講普通話。用戶講：" + text,
+                    }[lang]
                     source = read_stream()
                     preview = ""
                 if preview:
@@ -1711,6 +1856,9 @@ class Conversation:
             self.audio_until = 0.
             self.metrics = {}
             self.active_until = time.monotonic() + WINDOW_SECONDS
+            if self._duplicate_turn(text):
+                await self.idle()
+                return
             requested = requested_language(text)
             if requested:
                 await self.adopt_language(requested, remind=True)
@@ -1763,6 +1911,7 @@ class Conversation:
             )
             await self.perf(asr=millis(started))
             woke, text = addressed_text(recognition.text[:400])
+            text = correct_homophones(text)
             resumed = woke and self.sleeping
             if not woke and (self.sleeping or (self.mode == "wake" and not self.active())):
                 await self.attention("paused" if self.sleeping else "wake")
@@ -1822,6 +1971,9 @@ class Conversation:
                 if verdict == "unclear":
                     await self.unclear(voice.seconds)
                     return
+            if text and self._duplicate_turn(text):
+                await self.idle(away=True)
+                return
             if voice.embedding is not None and voice.seconds >= MIN_ENROLL_SECONDS and (
                     self.profile.vector is None or sim is None or sim >= LOW or woke):
                 self.profile.update(voice.embedding, voice.db, replace=woke and sim is not None and sim < LOW)

@@ -10,11 +10,13 @@ import numpy as np
 
 import attention
 from conversation import (
-    Conversation, DATE_ASK, addressed_text, calendar_reply, confirmed_weather_place, is_affirmation,
-    mostly_cjk, polish, requested_language,
+    NAMED_CHATTER, clock_reply,
+    Conversation, DATE_ASK, addressed_text, calendar_reply, confirmed_weather_place, correct_homophones,
+    is_affirmation,
+    looks_like_mandarin, mostly_cjk, polish, requested_language,
     split_phrase, strip_language_request, switch_only, switch_question, wants_media_stop, wants_stop,
 )
-from engines import FILLERS, PROMPTS, STOCK, VOICES, Clip, Offline, Recognized, Voice, news_topic, stock_query
+from engines import FILLERS, PROMPTS, STOCK, VOICES, WHY_MOVE, Clip, Offline, Recognized, Voice, news_topic, stock_query
 from knowledge import Knowledge
 from memory import Memory, friend_name, introduction
 
@@ -241,6 +243,12 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(seen[0][0], "news")
         await self.say("小廣同學，幫我查台積電的新聞。")
         self.assertIn("news", [kind for kind, _ in seen[1:]])
+        # Why a price moved is a news lookup, even after a quote question.
+        self.assertTrue(WHY_MOVE.search("輝達為什麼跌？"))
+        seen.clear()
+        await self.say("小廣同學，輝達股價為什麼跌？")
+        self.assertEqual(seen[0][0], "news")
+        self.assertIn("輝達", seen[0][1])
 
     async def test_stock_uses_knowledge_when_web_has_no_price(self):
         self.knowledge.replace_category("quote", [{
@@ -427,6 +435,32 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requested_language("不要講台語，用廣東話"), "yue")
         self.assertEqual(requested_language("不要講台語"), "zh")
         self.assertIsNone(requested_language("今天的台語新聞"))
+        # Language-switch commands are understood in every reply mode, in any language.
+        for phrase, lang in (("改成中文", "zh"), ("切中文", "zh"), ("中文", "zh"),
+                             ("換做中文", "zh"), ("講返中文", "zh"), ("用中文講", "zh"),
+                             ("Please change to traditional Chinese", "zh"),
+                             ("change to Chinese", "zh"), ("改做台語", "nan"),
+                             ("切做廣東話", "yue"), ("英文", "en"), ("改成英文", "en")):
+            self.assertEqual(requested_language(phrase), lang, phrase)
+            self.assertTrue(switch_only(phrase), phrase)
+
+    async def test_chinese_switch_command_while_in_english_mode(self):
+        await self.say("小廣同學，用英文回答。")
+        self.assertEqual(self.session.language, "en")
+        await self.say("小廣同學，改成中文")
+        self.assertEqual(self.session.language, "zh")
+        await self.say("小廣同學，切台語")
+        self.assertEqual(self.session.language, "nan")
+        await self.say("小廣同學，講返中文")
+        self.assertEqual(self.session.language, "zh")
+
+    async def test_same_sentence_delivered_twice_answered_once(self):
+        await self.say("小廣同學，今天有什麼新聞？")
+        users = len(self.wire.of("user"))
+        assistants = len(self.wire.of("assistant"))
+        await self.say("小廣同學，今天有什麼新聞？")
+        self.assertEqual(len(self.wire.of("user")), users)
+        self.assertEqual(len(self.wire.of("assistant")), assistants)
 
     async def test_yes_answers_confirmed_taipei_weather(self):
         self.session.mode = "direct"
@@ -462,7 +496,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
         await self.say("小廣同學，用中文回答。")
         self.assertEqual(self.session.language, "zh")
-        self.assertEqual(self.session.voice, "male")  # stays on the forced male default
+        self.assertEqual(self.session.voice, "female")  # preferred voice restored after single-speaker nan
         await self.say("小廣同學，用英文回答。")
         self.assertEqual(self.session.language, "en")
         await self.say("小廣同學，用廣東話回答。")
@@ -472,12 +506,156 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.language, "nan")
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
 
+
+    async def test_taiwanese_cantonese_followup_stays_in_language(self):
+        # Bare language name after wake word switches; switch-only must not re-answer.
+        self.assertEqual(requested_language("小廣同學，台語"), "nan")
+        self.assertEqual(requested_language("小廣同學，廣東話"), "yue")
+        self.assertTrue(switch_only("小廣同學，切台語"))
+        self.assertEqual(switch_question("小廣同學，切廣東話"), "")
+        self.assertTrue(looks_like_mandarin("好的，我可以幫你查天氣。", "yue"))
+        self.assertFalse(looks_like_mandarin("好呀，我而家幫你查天氣。", "yue"))
+        self.assertTrue(looks_like_mandarin("現在是下午兩點。", "nan"))
+        self.assertIn("而家係", clock_reply("yue"))
+        self.assertIn("這馬是", clock_reply("nan"))
+        self.assertIn("今日係", calendar_reply("今天星期幾？", "yue"))
+        self.assertIn("今仔日是", calendar_reply("今天星期幾？", "nan"))
+
+        replies = {
+            "yue": "好呀，我而家幫你查天氣，今日唔會落雨。",
+            "nan": "好，我這馬共你查天氣，今仔日袂落雨。",
+        }
+        for lang, phrase, expected in (
+            ("nan", "小廣同學，切台語", replies["nan"]),
+            ("yue", "小廣同學，切廣東話", replies["yue"]),
+        ):
+            calls = []
+
+            async def stream(messages, stream_lang, results, **opts):
+                calls.append((messages[-1]["content"], stream_lang))
+                # First attempt slips into Mandarin; retry must be in dialect.
+                yield "好的，我可以幫你查天氣。" if len(calls) == 1 else expected
+
+            with patch.object(self.b, "stream", stream):
+                self.b.streamed = False
+                await self.say(phrase)
+                self.assertEqual(self.session.language, lang)
+                self.assertFalse(calls)  # switch-only: no re-answer
+                await self.say("小廣同學，今天天氣如何？")
+            self.assertEqual(self.session.language, lang)
+            self.assertEqual([call[1] for call in calls], [lang, lang])
+            self.assertEqual(self.s.lang, lang)
+            spoken = self.wire.of("assistant")[-1]["text"]
+            self.assertIn(expected, spoken)
+            self.assertNotIn("我可以幫你", spoken)
+
     async def test_taiwanese_rejects_female_while_locked(self):
         await self.say("小廣同學，用台語回答。")
         self.assertEqual(self.session.voice, "male")
         await self.session.control({"type": "voice", "value": "female"})
-        self.assertEqual(self.session.voice, "male")
+        self.assertEqual(self.session.voice, "male")  # nan TTS is single-speaker
+        self.assertEqual(self.session.preferred_voice, "female")
         self.assertTrue(any("男聲" in event.get("text", "") for event in self.wire.of("notice")))
+        await self.say("小廣同學，用中文回答。")
+        self.assertEqual(self.session.voice, "female")  # preference restored, not lost
+
+    async def test_taiwanese_switch_variants_and_repeat_not_swallowed(self):
+        for phrase in ("切換成台語", "我要聽台語", "台語模式", "切台魚", "小廣同學，台語"):
+            self.assertEqual(requested_language(phrase), "nan", phrase)
+            self.assertTrue(switch_only(phrase), phrase)
+        await self.say("小廣同學，切台語")
+        self.assertEqual(self.session.language, "nan")
+        users = len(self.wire.of("user"))
+        await self.say("小廣同學，切台語")  # repeat within dedupe window still acks
+        self.assertEqual(self.session.language, "nan")
+        self.assertEqual(len(self.wire.of("user")), users + 1)
+
+    def test_stt_homophone_correction_is_context_safe(self):
+        # 2026-12-16 voice test mishearings, fixed only in the right context.
+        for heard, fixed in (
+            ("微達的股價是多少", "輝達的股價是多少"),
+            ("微達為什麼跌", "輝達為什麼跌"),
+            ("查一下微達的股票", "查一下輝達的股票"),
+            ("space act股價多少", "SpaceX股價多少"),
+            ("spaceact的股價是多少", "SpaceX的股價是多少"),
+            ("Space Act 股票為什麼跌", "SpaceX 股票為什麼跌"),
+            ("查一下 SPACE-ACT 的報價", "查一下 SpaceX 的報價"),
+            ("space_act ticker", "SpaceX ticker"),
+            ("what is the space act stock price", "what is the SpaceX stock price"),
+            ("竊臺宇", "切台語"), ("竊台語", "切台語"), ("切臺宇", "切台語"),
+            ("竊臺語", "切台語"), ("切台宇", "切台語"), ("幫我竊臺宇", "幫我切台語"),
+            ("蓋成中文", "改成中文"), ("請蓋成中文。", "請改成中文。"),
+            ("蓋成中文，今天天氣如何", "改成中文，今天天氣如何"),
+            ("蓋成英文", "改成英文"), ("蓋成台語", "改成台語"),
+        ):
+            self.assertEqual(correct_homophones(heard), fixed, heard)
+        self.assertEqual(requested_language(correct_homophones("竊臺宇")), "nan")
+        self.assertTrue(switch_only(correct_homophones("竊台語")))
+        self.assertEqual(requested_language(correct_homophones("蓋成中文")), "zh")
+        self.assertTrue(switch_only(correct_homophones("蓋成中文")))
+        # Corrected SpaceX (SPCX) feeds the quote query, not the mishearing.
+        query = stock_query(correct_homophones("space act股價多少"))
+        self.assertIn("SpaceX", query)
+        self.assertNotIn("space act", query.lower())
+        # Ordinary sentences keep their words: no stock talk, no switch command.
+        for plain in (
+            "微達今天來我家吃飯",
+            "微達到機場了，幫我看股價",
+            "space act 是什麼意思",
+            "我昨天看了一部叫 spaceact 的電影",
+            "space action 的股價是多少",
+            "workspace act 的股價是多少",
+            "竊台語課本被偷了",
+            "這棟房子蓋成中文學校",
+            "蓋成中文招牌很漂亮",
+            "他把招牌蓋成中文",
+            "蓋成中文吧台很漂亮",
+        ):
+            self.assertEqual(correct_homophones(plain), plain, plain)
+            self.assertIsNone(requested_language(correct_homophones(plain)), plain)
+
+    async def test_misheard_switch_and_stock_utterances_end_to_end(self):
+        await self.say("小廣同學，竊臺宇")
+        self.assertEqual(self.session.language, "nan")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "切台語")
+        await self.say("小廣同學，蓋成中文")
+        self.assertEqual(self.session.language, "zh")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "改成中文")
+        seen = []
+
+        async def lookup(kind, text, lang):
+            seen.append((kind, text))
+            return [{"url": "https://example.test/news", "title": text, "snippet": "背景資料"}]
+
+        self.b.lookup = lookup
+        await self.say("小廣同學，微達股價為什麼跌？")
+        self.assertEqual(seen[0][0], "news")
+        self.assertIn("輝達", seen[0][1])
+        self.assertNotIn("微達", seen[0][1])
+        await self.say("小廣同學，space act股價多少？")
+        # A background "extra" lookup from the news turn may interleave.
+        quote = next(item for item in seen[1:] if item[0] == "quote")
+        self.assertIn("SpaceX", quote[1])
+        self.assertNotIn("space act", quote[1].lower())
+        self.assertEqual(self.wire.of("user")[-1]["text"], "SpaceX股價多少？")
+        # A real 蓋成 sentence is answered as-is, not treated as a switch.
+        self.b.streamed = False
+        await self.say("小廣同學，這棟大樓蓋成中文學校了")
+        self.assertEqual(self.session.language, "zh")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "這棟大樓蓋成中文學校了")
+        self.assertTrue(self.b.streamed)
+        self.assertFalse(self.wire.of("assistant")[-1]["text"].startswith("switch"))
+
+    async def test_male_female_voice_switch_changes_tts(self):
+        await self.session.control({"type": "settings", "voice": "male"})
+        self.assertEqual((self.session.voice, self.session.preferred_voice), ("male", "male"))
+        await self.say("小廣同學，你是誰？")
+        self.assertIn(b"\x10\x20", [a["pcm"] for a in self.wire.of("audio")])
+        await self.session.control({"type": "voice", "value": "female"})
+        self.assertEqual((self.session.voice, self.session.preferred_voice), ("female", "female"))
+        self.assertEqual(self.wire.of("voice")[-1]["value"], "female")
+        await self.say("小廣同學，你叫什麼名字？")
+        self.assertIn(b"\x30\x40", [a["pcm"] for a in self.wire.of("audio")])
 
     async def test_profile_retrieval_and_clear(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -602,6 +780,13 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(addressed_text("小光同學，幫我查一下台北天氣。"), (True, "幫我查一下台北天氣。"))
         self.assertEqual(addressed_text("小安，幫我查一下台北天氣。"), (False, "小安，幫我查一下台北天氣。"))
         self.assertEqual(addressed_text("他說小廣同學，你覺得呢"), (False, "他說小廣同學，你覺得呢"))
+        # Talking to family nearby is an aside, not addressed to 小廣同學.
+        self.assertTrue(NAMED_CHATTER.match("媽，我等一下就下去吃飯。"))
+        self.assertTrue(NAMED_CHATTER.match("爸，你先吃。"))
+        self.assertTrue(NAMED_CHATTER.match("媽我等一下就下去吃飯。"))
+        self.assertTrue(NAMED_CHATTER.match("Mom, I will eat later."))
+        self.assertFalse(NAMED_CHATTER.match("媽祖廟在哪裡？"))
+        self.assertFalse(NAMED_CHATTER.match("小廣同學，今天台北天氣如何？"))
         self.assertEqual(split_phrase("你好啊。剩餘"), ("", "你好啊。剩餘"))
         self.assertEqual(split_phrase("今天很開心。接下來"), ("今天很開心。", "接下來"))
         self.assertTrue(wants_stop("請停止"))

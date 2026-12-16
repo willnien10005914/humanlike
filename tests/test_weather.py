@@ -39,3 +39,14 @@ class WeatherTests(unittest.TestCase):
         self.assertEqual(dry, "東京現在 12 度，多雲，沒有下雨。")
         spoken = weather_report({"place": "台北", "temperature": 18.2, "precipitation": 1.2, "code": 61}, "nan")
         self.assertEqual(spoken, "台北這馬十八度，落雨，降雨量一點二毫米。")
+
+    def test_report_states_daily_high_low_and_rain_chance(self):
+        today = weather_report({"place": "台北", "temperature": 23, "precipitation": 0, "code": 3,
+                                "rain_chance": 2, "high": 23, "low": 17}, "zh")
+        self.assertIn("降雨機率約 2%", today)
+        self.assertIn("最高 23 度、最低 17 度", today)
+        tomorrow = weather_report({"place": "台北", "when": "tomorrow", "temperature": 21,
+                                   "precipitation": 1.0, "code": 51, "rain_chance": 84,
+                                   "high": 21, "low": 19}, "zh")
+        self.assertIn("明天", tomorrow)
+        self.assertIn("最高 21 度、最低 19 度", tomorrow)

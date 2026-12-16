@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 from knowledge import Knowledge, format_as_of, offline_preface
+from knowledge_agent import QUOTE_TARGETS
 
 
 class KnowledgeTests(unittest.TestCase):
@@ -51,6 +52,13 @@ class KnowledgeTests(unittest.TestCase):
         self.assertIn("尚未上市", spacex)
         market = self.store.quote_speech("請查一下今天的股市", "zh")
         self.assertIn("20000", market.replace(",", ""))
+
+    def test_spacex_and_anthropic_are_listed_quotes(self):
+        targets = {item["name"]: item for item in QUOTE_TARGETS}
+        self.assertEqual(targets["SpaceX"]["symbol"], "SPCX")
+        self.assertEqual(targets["SpaceX"]["kind"], "stock")
+        self.assertEqual(targets["Anthropic"]["symbol"], "ANT")
+        self.assertEqual(targets["Anthropic"]["kind"], "stock")
 
     def test_weather_rag_mentions_version(self):
         self.store.replace_category("weather", [{
@@ -123,6 +131,33 @@ class KnowledgeTests(unittest.TestCase):
         self.assertIn("蜘蛛人", year)
         self.assertNotIn("高寮大劫", year)
         self.assertIsNone(self.store.movie_speech("今天天氣如何", "zh"))
+
+    def test_movie_speech_bypasses_useless_cache(self):
+        # Fresh-but-useless cache (names no movie) must not be served, however
+        # new it is; a line naming a real movie still answers.
+        self.store.replace_category("movie", [
+            {
+                "title": "台灣上映",
+                "body": "查不到重點電影。",
+                "payload": {"market": "tw", "speech": {"zh": "查不到重點電影。"}},
+            },
+            {
+                "title": "2026",
+                "body": "2026年全球最賣座是蜘蛛人：重生日。",
+                "payload": {"market": "world", "speech": {"zh": "2026年全球最賣座是蜘蛛人：重生日。"}},
+            },
+        ], refreshed_at="2026-12-16T23:00:00")
+        spoken = self.store.movie_speech("最火紅的電影是什麼", "zh")
+        self.assertIn("蜘蛛人", spoken)
+        self.assertNotIn("查不到", spoken)
+        self.store.replace_category("movie", [
+            {
+                "title": "台灣上映",
+                "body": "查不到重點電影，沒有重點片名。",
+                "payload": {"market": "tw", "speech": {"zh": "查不到重點電影，沒有重點片名。"}},
+            },
+        ], refreshed_at="2026-12-16T23:05:00")
+        self.assertIsNone(self.store.movie_speech("最火紅的電影是什麼", "zh"))
 
     def test_as_of_formatting(self):
         self.assertEqual(format_as_of("2026-12-14T07:05:00"), "12月14日7點05分")
