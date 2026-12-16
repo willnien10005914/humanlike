@@ -1478,6 +1478,25 @@ class Conversation:
             await self.speak_joke(voice, lang, speed)
             return
         movie_line = self.knowledge.movie_speech(text, lang)
+        movie_trending = bool(re.search(
+            r"(?:最火紅|最紅|最熱門|最賣座|票房最高|熱門).{0,6}(?:電影|片)|"
+            r"(?:電影|片).{0,6}(?:最火紅|最紅|最熱門|最賣座|票房最高)|"
+            r"\b(?:most popular|hottest|top[- ]grossing|biggest) (?:movie|film)\b",
+            text or "", re.I))
+        if movie_trending and not movie_line and not quick:
+            # No cache line names an actual movie: search the web, and if that
+            # fails say so with today's date instead of inventing a title.
+            if getattr(self.brain, "search_url", ""):
+                kind = "search"
+            else:
+                today = time.strftime("%Y-%m-%d")
+                quick = {
+                    "zh": f"我今天（{today}）上網查不到目前最火紅的電影，不敢亂猜片名。",
+                    "yue": f"我今日（{today}）上網查唔到而家最紅嘅電影，唔敢亂估戲名。",
+                    "nan": f"我今仔日（{today}）上網揣無這馬上紅的電影，毋敢烏白猜片名。",
+                    "en": f"I could not find today's ({today}) most popular movie online, so I will not guess a title.",
+                }[lang]
+                kind = None
         if movie_line:
             quick = movie_line
             kind = None
@@ -1609,6 +1628,14 @@ class Conversation:
                     }]
         elif kind == "search":
             results = []
+        if movie_trending and kind == "search" and not results and not quick:
+            today = time.strftime("%Y-%m-%d")
+            quick = {
+                "zh": f"我今天（{today}）上網查不到目前最火紅的電影，不敢亂猜片名。",
+                "yue": f"我今日（{today}）上網查唔到而家最紅嘅電影，唔敢亂估戲名。",
+                "nan": f"我今仔日（{today}）上網揣無這馬上紅的電影，毋敢烏白猜片名。",
+                "en": f"I could not find today's ({today}) most popular movie online, so I will not guess a title.",
+            }[lang]
         elif kind == "travel" and not quick:
             cached = self.knowledge.offline_answer(text, lang, kind="travel")
             # Travel turns do not call the live web; enrich the LLM with the cached itinerary.

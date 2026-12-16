@@ -38,6 +38,15 @@ _NEWS_ASK = re.compile(r"新聞|頭條|快訊|時事|\bnews\b|\bheadlines?\b", r
 _TECH_ASK = re.compile(r"科技|技術|AI|人工智慧|晶片|半導體|台積電|\btech\b|\bAI\b|\bsemiconductor\b", re.I)
 _TRAVEL_ASK = re.compile(r"旅遊|旅行|景點|去哪|推薦.*玩|\btravel\b|\btrip\b|\bvacation\b", re.I)
 _JOKE_ASK = re.compile(r"笑話|\bjokes?\b", re.I)
+# Cache lines that name no actual movie ("查不到重點電影" and friends) are
+# useless however fresh they are: never serve them as the answer.
+_USELESS_MOVIE = re.compile(
+    r"查不到|查無|揣無|查唔到|沒有重點|無重點|冇重點|重點電影|"
+    r"沒有(?:新的?)?(?:電影|片名|上映)|暫無(?:電影|資料)|"
+    r"no (?:key|notable|popular|new) (?:movies?|films?)|"
+    r"couldn'?t find|could not find|no results",
+    re.I,
+)
 _MOVIE_ASK = re.compile(
     r"電影|院線|上映|票房|戲院|電影院|最紅的片|最賣座|"
     r"\b(?:movies?|films?|box office|now playing|in theaters)\b",
@@ -429,7 +438,7 @@ class Knowledge:
         rows = self.movie_rows()
         if not rows:
             return None
-        want_year = bool(re.search(r"2026|今年|最紅|最賣座|最高|票房榜|top gross|biggest", text or "", re.I))
+        want_year = bool(re.search(r"2026|今年|最火紅|最紅|最熱門|最賣座|最高|票房榜|top gross|biggest|most popular|hottest", text or "", re.I))
         markets = []
         if re.search(r"台灣|臺灣|\btaiwan\b", text or "", re.I):
             markets.append("tw")
@@ -450,7 +459,8 @@ class Knowledge:
         if not chosen:
             chosen = rows[:1]
         parts = [_movie_line(row, lang) for row in chosen]
-        spoken = "".join(part for part in parts if part)
+        parts = [part for part in parts if part and not _USELESS_MOVIE.search(part)]
+        spoken = "".join(parts)
         return spoken or None
 
     def speak_weather(self, hit, lang, place):
