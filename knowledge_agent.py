@@ -108,7 +108,39 @@ SEED_JOKES = (
     "鬧鐘很愛現，因為它每天都搶著出風頭。",
     "電梯很有禮貌，因為它總是請人先走。",
     "雲端很健忘，因為它老是掉包。",
+    "為什麼時鐘很忙？因為它分秒必爭。",
+    "為什麼貓喜歡電腦？因為它想抓滑鼠。",
+    "為什麼烏龜跑得慢？因為它把房子背在身上。",
+    "為什麼橡皮擦很忙？因為大家都把錯誤交給它。",
+    "為什麼火車不會迷路？因為它有軌道可走。",
+    "為什麼鑰匙很孤單？因為它常常被鎖在門外。",
+    "為什麼月亮晚上才出來？因為白天太陽太亮了。",
+    "為什麼鉛筆總是很累？因為它一直被削。",
+    "為什麼信箱很安靜？因為它只會收信，不會說話。",
+    "為什麼雨傘不開心？因為它總是在淋雨。",
+    "為什麼字典很厚？因為它單字太多。",
+    "為什麼鞋子很累？因為它每天都在走路。",
+    "為什麼冰箱很酷？因為它整天都在冷藏。",
+    "為什麼橋很堅強？因為它不怕有人從身上走過去。",
+    "小明問爸爸，為什麼晚上要關燈？爸爸說，因為燈泡也要睡覺。",
+    "為什麼星星會眨眼？因為夜空太亮，它有點害羞。",
+    "為什麼海很鹹？因為魚都不肯流汗。",
+    "為什麼書包很重？因為它把今天的功課都背起來了。",
+    "為什麼太陽不收費？因為它本來就是免費的光。",
+    "為什麼雲很懶？因為它整天都在天上飄。",
 )
+_JOKE_BLOCK = re.compile(
+    r"(?:死|殺|姦|淫|操|幹|媽|屎|尿|大便|屁股|廁所|鼻涕|裸|色情|嫖|妓|傻逼|傻B|\bSB\b|"
+    r"流氓|吐血|太監|太监|醉|酒|屌|強姦|强奸|笨蛋|白痴|"
+    r"女人|女生|黑人|白人|種族|和尚|老衲|師太|瘋|歧視|地獄|皇帝|太子|寶馬|買不起)",
+    re.I,
+)
+_EN_JOKE_BLOCK = re.compile(
+    r"\b(?:sex|sexual|naked|nude|damn|hell|kill|killed|dead|death|fart|poop|dick|"
+    r"breast|porn|drunk|ass|shit|fuck|dysfunction)\b",
+    re.I,
+)
+_ZH_JOKE_URL = "https://v.api.aa1.cn/api/api-wenan-gaoxiao/index.php?aa1=json"
 
 TRAVEL_FALLBACK = {
     "台南": "台南適合一日遊：早上安平古堡，中午牛肉湯，傍晚漁光島看夕陽。",
@@ -368,28 +400,87 @@ async def refresh_music(http, store: Knowledge, stamp: str):
     return len(rows[:40])
 
 
+def _clean_joke(text, lang):
+    text = " ".join((text or "").split()).strip()
+    if lang == "zh":
+        text = convert(text, "zh-tw")
+        if len(text) < 8 or len(text) > 90 or _JOKE_BLOCK.search(text):
+            return ""
+        if not re.search(r"[\u3400-\u9fff]", text):
+            return ""
+        return text
+    if len(text) < 12 or len(text) > 180 or _EN_JOKE_BLOCK.search(text):
+        return ""
+    if re.search(r"[\u3400-\u9fff]", text):
+        return ""
+    return text
+
+
+async def _pull_jokes(http, url, pull, lang, limit, attempts):
+    found = []
+    seen = set()
+    failures = 0
+    headers = {**HTTP_HEADERS, "Accept": "application/json"}
+    for _ in range(attempts):
+        if len(found) >= limit or failures >= 3:
+            break
+        try:
+            async with http.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as response:
+                response.raise_for_status()
+                data = await response.json(content_type=None)
+            text = _clean_joke(pull(data), lang)
+        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, IndexError) as exc:
+            LOG.warning("joke api failed: %s", type(exc).__name__)
+            failures += 1
+            continue
+        failures = 0
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        found.append(text)
+    return found
+
+
 async def refresh_jokes(http, store: Knowledge, stamp: str):
     rows = [{"title": f"笑話{i+1}", "body": joke, "lang": "zh", "source": "seed", "payload": {}}
             for i, joke in enumerate(SEED_JOKES)]
-    headers = {"Accept": "application/json", "User-Agent": "humanlike-knowledge-agent"}
-    for _ in range(5):
-        try:
-            async with http.get(
-                "https://icanhazdadjoke.com/",
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=6),
-            ) as response:
-                response.raise_for_status()
-                data = await response.json()
-            joke = str(data.get("joke") or "").strip()
-            if joke:
-                rows.append({"title": "Dad joke", "body": joke, "lang": "en",
-                             "source": "https://icanhazdadjoke.com/", "payload": {}})
-        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError) as exc:
-            LOG.warning("joke api failed: %s", type(exc).__name__)
-            break
+    seen = {row["body"] for row in rows}
+
+    def zh_pull(data):
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return str(data[0].get("gaoxiao") or "")
+        return ""
+
+    fetched = await _pull_jokes(http, _ZH_JOKE_URL, zh_pull, "zh", limit=12, attempts=16)
+    for joke in fetched:
+        if joke not in seen:
+            seen.add(joke)
+            rows.append({
+                "title": f"笑話{len(rows)+1}",
+                "body": joke,
+                "lang": "zh",
+                "source": _ZH_JOKE_URL,
+                "payload": {},
+            })
+    english = await _pull_jokes(
+        http,
+        "https://icanhazdadjoke.com/",
+        lambda data: str((data or {}).get("joke") or ""),
+        "en",
+        limit=8,
+        attempts=12,
+    )
+    for joke in english:
+        rows.append({
+            "title": "Dad joke",
+            "body": joke,
+            "lang": "en",
+            "source": "https://icanhazdadjoke.com/",
+            "payload": {},
+        })
     store.replace_category("joke", rows, refreshed_at=stamp)
-    LOG.info("jokes -> %s", len(rows))
+    LOG.info("jokes -> %s (zh seed %s, zh fetched %s, en %s)",
+             len(rows), len(SEED_JOKES), len(fetched), len(english))
     return len(rows)
 
 
@@ -436,6 +527,187 @@ async def refresh_travel(http, store: Knowledge, stamp: str):
     return len(rows)
 
 
+# Public prices plus two private companies. Aliases are what 小安 matches in speech.
+QUOTE_TARGETS = (
+    {"name": "台灣加權指數", "symbol": "^TWII", "stooq": "^twii", "kind": "index",
+     "aliases": ["台灣股市", "台股", "加權指數", "台灣加權", "台灣"]},
+    {"name": "美國標普500", "symbol": "^GSPC", "stooq": "^spx", "kind": "index",
+     "aliases": ["美國股市", "美股", "標普500", "標普", "美國"]},
+    {"name": "日經指數", "symbol": "^N225", "stooq": "^nkx", "kind": "index",
+     "aliases": ["日本股市", "日股", "日經指數", "日經", "日本"]},
+    {"name": "韓國綜合指數", "symbol": "^KS11", "stooq": "^kospi", "kind": "index",
+     "aliases": ["韓國股市", "韓股", "韓國綜合", "韓國"]},
+    {"name": "廣達電腦", "symbol": "2382.TW", "stooq": "2382.tw", "kind": "stock",
+     "aliases": ["廣達電腦", "廣達", "Quanta"]},
+    {"name": "NVIDIA", "symbol": "NVDA", "stooq": "nvda.us", "kind": "stock",
+     "aliases": ["NVIDIA", "Nvidia", "輝達", "英偉達", "NVDA"]},
+    {"name": "Tesla", "symbol": "TSLA", "stooq": "tsla.us", "kind": "stock",
+     "aliases": ["Tesla", "特斯拉", "TSLA"]},
+    {"name": "Meta", "symbol": "META", "stooq": "meta.us", "kind": "stock",
+     "aliases": ["Meta", "Facebook", "臉書", "META"]},
+    {"name": "Intel", "symbol": "INTC", "stooq": "intc.us", "kind": "stock",
+     "aliases": ["Intel", "英特爾", "INTC"]},
+    {"name": "AMD", "symbol": "AMD", "stooq": "amd.us", "kind": "stock",
+     "aliases": ["AMD", "超微"]},
+    {"name": "SpaceX", "symbol": "", "kind": "private",
+     "aliases": ["SpaceX", "Space X", "太空探索"]},
+    {"name": "Anthropic", "symbol": "", "kind": "private",
+     "aliases": ["Anthropic", "antrophic", "Antrophic"]},
+)
+
+
+def _quote_body(item, price=None, currency=""):
+    if item["kind"] == "private":
+        return f"{item['name']}尚未上市，沒有公開股價。"
+    if item["kind"] == "index":
+        return f"{item['name']}是{price:,.0f}點。"
+    unit = {"USD": "美元", "TWD": "台幣", "JPY": "日圓", "KRW": "韓元"}.get(currency, currency)
+    return f"{item['name']}的股價是{price:,.2f}{unit}。"
+
+
+async def _yahoo_quote(http, symbol):
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/" + urllib.parse.quote(symbol, safe="")
+    async with http.get(url, params={"interval": "1d", "range": "5d"}) as response:
+        response.raise_for_status()
+        data = await response.json()
+    meta = ((data.get("chart") or {}).get("result") or [None])[0]
+    meta = (meta or {}).get("meta") or {}
+    price = meta.get("regularMarketPrice")
+    if price is None:
+        raise ValueError("missing price")
+    return float(price), str(meta.get("currency") or "")
+
+
+async def _stooq_quote(http, symbol):
+    async with http.get(
+        "https://stooq.com/q/l/",
+        params={"s": symbol, "f": "sd2t2ohlcv", "h": "", "e": "csv"},
+    ) as response:
+        response.raise_for_status()
+        text = await response.text()
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) < 2 or "N/D" in lines[1]:
+        raise ValueError("stooq miss")
+    close = lines[1].split(",")[6]
+    return float(close), ""
+
+
+async def refresh_quotes(http, store: Knowledge, stamp: str):
+    """Cache index levels and large-cap prices. Private firms are stored as not listed."""
+    rows = []
+    for item in QUOTE_TARGETS:
+        price = None
+        currency = ""
+        source = "local"
+        if item["kind"] != "private":
+            try:
+                price, currency = await _yahoo_quote(http, item["symbol"])
+                source = f"https://finance.yahoo.com/quote/{urllib.parse.quote(item['symbol'], safe='')}"
+            except Exception as exc:
+                LOG.warning("quote yahoo %s failed: %s", item["symbol"], type(exc).__name__)
+                try:
+                    price, currency = await _stooq_quote(http, item["stooq"])
+                    source = "https://stooq.com/"
+                except Exception as second:
+                    LOG.warning("quote stooq %s failed: %s", item["stooq"], type(second).__name__)
+                    continue
+            await asyncio.sleep(0.25)
+        if item["kind"] != "private" and price is None:
+            continue
+        body = _quote_body(item, price, currency)
+        rows.append({
+            "title": item["name"],
+            "body": body,
+            "place": item["name"],
+            "lang": "zh",
+            "source": source,
+            "payload": {
+                "name": item["name"],
+                "symbol": item["symbol"],
+                "kind": item["kind"],
+                "public": item["kind"] != "private",
+                "price": price,
+                "currency": currency,
+                "aliases": item["aliases"],
+            },
+        })
+        LOG.info("quote %s -> %s", item["name"], body)
+    store.replace_category("quote", rows, refreshed_at=stamp)
+    return len(rows)
+
+
+MOVIE_SNAPSHOT = (
+    {
+        "market": "world",
+        "title": "2026全球最賣座",
+        "source": "https://www.boxofficemojo.com/year/world/2026/",
+        "speech": {
+            "zh": "2026年全球最賣座，統計到12月15日，第一是蜘蛛人：重生日，約25.4億美元，接著是奧德賽約18.1億、玩具總動員5約11.5億、Michael約10.3億，以及超級瑪利歐銀河電影版約10.1億美元。",
+            "en": "As of December 15, the biggest movies of 2026 are Spider-Man: Brand New Day at about 2.54 billion dollars, The Odyssey at 1.81 billion, Toy Story 5 at 1.15 billion, Michael at 1.03 billion, and The Super Mario Galaxy Movie at 1.01 billion.",
+        },
+    },
+    {
+        "market": "us",
+        "title": "美國上映",
+        "source": "https://www.boxofficemojo.com/weekend/2026W50/",
+        "speech": {
+            "zh": "美國上週末票房由 Zero A.D.: The Birth of Christ 領先，飢餓遊戲：黎明收割和 Focker In-Law 排在後面。12月18日將上映復仇者聯盟：末日崛起和沙丘：第三部。",
+            "en": "Last weekend in the US, Zero A.D.: The Birth of Christ led the box office, followed by The Hunger Games: Sunrise on the Reaping and Focker In-Law. Avengers: Doomsday and Dune: Part Three open on December 18.",
+        },
+    },
+    {
+        "market": "tw",
+        "title": "台灣上映",
+        "source": "https://premiere.itman.net.tw/",
+        "speech": {
+            "zh": "台灣目前最賣座的新片是國片高寮大劫，累計票房約4316萬元。熱映中還有沙丘：第三部、飢餓遊戲：黎明收割和哥吉拉-0.0。復仇者聯盟：末日崛起預計12月16日上映。",
+            "en": "In Taiwan, the local film Gao Liao Da Jie is the current box-office leader at about 43 million New Taiwan dollars. Dune: Part Three, The Hunger Games: Sunrise on the Reaping, and Godzilla Minus Zero are also playing. Avengers: Doomsday opens on December 16.",
+        },
+    },
+    {
+        "market": "kr",
+        "title": "韓國上映",
+        "source": "https://www.yna.co.kr/view/AKR20261214035100005",
+        "speech": {
+            "zh": "韓國12月票房由國片暴雪連續領先，累計約133萬人次。蠟筆小新劇場版妖怪假期、女巫王國和吉伊卡哇也在熱映。",
+            "en": "In Korea this December, the local thriller White Blast has stayed number one, with about 1.33 million admissions. Crayon Shin-chan's yokai vacation movie, Hexed, and Chiikawa are also in theaters.",
+        },
+    },
+    {
+        "market": "jp",
+        "title": "日本上映",
+        "source": "https://www.cinematoday.jp/news/N0158538",
+        "speech": {
+            "zh": "日本上週末由 VIVANT 連兩週拿下第一，公開十天票房破105億日圓。藥屋少女的呢喃劇場版、哥吉拉-0.0，以及累計195億日圓的吉伊卡哇人魚島的秘密也在上映。",
+            "en": "In Japan last weekend, VIVANT was number one for a second week and passed 10.5 billion yen in ten days. The Apothecary Diaries movie, Godzilla Minus Zero, and Chiikawa, which has earned 19.5 billion yen, are also playing.",
+        },
+    },
+)
+
+
+async def refresh_movies(http, store: Knowledge, stamp: str):
+    """Store the December 15, 2026 theatrical snapshot. Live pages are recorded as sources."""
+    del http  # The figures below were checked against those pages on 2026-12-15.
+    rows = []
+    for item in MOVIE_SNAPSHOT:
+        body = item["speech"]["zh"]
+        rows.append({
+            "title": item["title"],
+            "body": body,
+            "place": item["market"],
+            "lang": "zh",
+            "source": item["source"],
+            "payload": {
+                "market": item["market"],
+                "as_of": "2026-12-15",
+                "speech": item["speech"],
+            },
+        })
+    store.replace_category("movie", rows, refreshed_at=stamp)
+    LOG.info("movies -> %s", len(rows))
+    return len(rows)
+
+
 async def run(categories, db_path=None):
     stamp = datetime.now().isoformat(timespec="seconds")
     store = Knowledge(db_path)
@@ -457,13 +729,17 @@ async def run(categories, db_path=None):
                 counts["travel"] = await refresh_travel(http, store, stamp)
             if "music" in categories:
                 counts["music"] = await refresh_music(http, store, stamp)
+            if "quote" in categories:
+                counts["quote"] = await refresh_quotes(http, store, stamp)
+            if "movie" in categories:
+                counts["movie"] = await refresh_movies(http, store, stamp)
         store.set_meta("refreshed_at", stamp)
-        store.set_meta("agent_version", "2")
+        store.set_meta("agent_version", "3")
         summary = {
             "refreshed_at": stamp,
             "path": str(store.path),
             "counts": {category: store.count(category)
-                       for category in ("weather", "news", "joke", "travel", "tech", "music")},
+                       for category in ("weather", "news", "joke", "travel", "tech", "music", "quote", "movie")},
             "ran": counts,
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -475,8 +751,8 @@ async def run(categories, db_path=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Cache live facts into the offline knowledge SQLite store")
     parser.add_argument("categories", nargs="*",
-                        default=["weather", "news", "tech", "joke", "travel", "music"],
-                        help="Subset: weather news tech joke travel music")
+                        default=["weather", "news", "tech", "joke", "travel", "music", "quote", "movie"],
+                        help="Subset: weather news tech joke travel music quote movie")
     parser.add_argument("--db", default=None, help="SQLite path (default .runtime/knowledge/store.sqlite)")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -485,9 +761,9 @@ def main(argv=None):
     for name in args.categories:
         name = name.lower()
         if name == "all":
-            wanted = ["weather", "news", "tech", "joke", "travel", "music"]
+            wanted = ["weather", "news", "tech", "joke", "travel", "music", "quote", "movie"]
             break
-        if name in {"weather", "news", "tech", "joke", "travel", "music"} and name not in wanted:
+        if name in {"weather", "news", "tech", "joke", "travel", "music", "quote", "movie"} and name not in wanted:
             wanted.append(name)
     if not wanted:
         parser.error("no valid categories")

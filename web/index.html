@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#11141c">
-  <title>小安 · 即時語音</title>
+  <title>小廣同學 · 即時語音</title>
   <link rel="stylesheet" href="/style.css?v=7">
-  <script type="module" src="/ui.js?v=15"></script>
+  <script type="module" src="/ui.js?v=16"></script>
 </head>
 <body>
   <header>
-    <div class="brand"><strong>小安</strong><span>即時語音</span></div>
+    <div class="brand"><strong>小廣同學</strong><span>即時語音</span></div>
     <div class="local"><i></i> Jetson 本機推論</div>
   </header>
   <main>
@@ -19,7 +19,7 @@
       <div class="orb" aria-hidden="true"><div class="surface"></div><div class="glow"></div></div>
       <div class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
       <h1 id="status" aria-live="polite" aria-atomic="true">準備通話</h1>
-      <p class="hint" id="hint">進入通話後，說「小安」就能開始聊天。</p>
+      <p class="hint" id="hint">進入通話後，說「小廣同學」就能開始聊天。</p>
       <div id="download" hidden>
         <p class="hint" id="download-label">下載中</p>
         <div class="download-track" aria-hidden="true"><span id="download-bar"></span></div>
@@ -49,7 +49,7 @@
     </div>
     <div class="actions">
       <button id="halt" type="button" disabled>停止回話</button>
-      <button id="fillers" type="button" aria-pressed="false" disabled title="關閉時只等模型回覆；開啟後會播短語助詞如 OK、我想一下">語助詞：關</button>
+      <button id="fillers" type="button" aria-pressed="false" disabled title="關閉時只等模型回覆；開啟後會播完整句子，例如等我一下、我想一下、知道了">語助詞：關</button>
       <button id="unstable" type="button" disabled>連線不穩</button>
     </div>
     <div class="settings">
@@ -85,9 +85,9 @@
     <p class="hint" id="taiwanese" hidden>台語 · 本機閩南語模型只有男聲，已自動改為男聲。說「換成國語」、「用英文」或「用廣東話」可切回。</p>
     <details class="transcript">
       <summary>對話文字</summary>
-      <div id="transcript" role="log"><p class="placeholder">小安只會顯示它打算回覆的對話。</p></div>
+      <div id="transcript" role="log"><p class="placeholder">小廣同學只會顯示它打算回覆的對話。</p></div>
       <form id="composer">
-        <input id="ask" type="text" maxlength="400" placeholder="打字問小安（無麥克風也可）" autocomplete="off" disabled>
+        <input id="ask" type="text" maxlength="400" placeholder="打字問小廣同學（無麥克風也可）" autocomplete="off" disabled>
         <button id="ask-send" type="submit" class="primary" disabled>送出</button>
       </form>
     </details>
@@ -121,6 +121,6 @@
       <p class="hint">網路是往返估計；錄音區段包含說話時間。推論可能重疊，不應直接加總。</p>
     </details>
   </main>
-  <footer>可說「用台語回答」、「用廣東話回答」、「用英文回答」或「先休息一下」。叫「小安」繼續。</footer>
+  <footer>可說「用台語回答」、「用廣東話回答」、「用英文回答」或「先休息一下」。叫「小廣同學」繼續。</footer>
 </body>
 </html>

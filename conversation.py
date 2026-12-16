@@ -13,7 +13,8 @@ from zhconv import convert
 from attention import IGNORED_EVENTS, MIN_ENROLL_SECONDS, NOISY_EVENTS, Profile, decide, MIXED, LOW
 from orchestra import Orchestra
 from engines import (
-    INPUT_RATE, NEWS, RUNTIME_DIR, STYLES, VAD_SILENCE, Offline, new_vad, news_topic,
+    INPUT_RATE, NEWS, RUNTIME_DIR, STOCK, STYLES, VAD_SILENCE, Offline, new_vad, news_topic,
+    stock_query,
     weather_intent, weather_place, weather_report, weather_when,
 )
 from knowledge import Knowledge
@@ -91,10 +92,10 @@ STOP = re.compile(
 )
 WAKE = re.compile(
     r"^(?:(?:(?:嘿|嗨|喂|你好|hey|hi|hello)\s*[，,。.!！、]?\s*)?"
-    r"(?:[小曉][安鞍]|小案|xiao[\s-]*an|小恩(?=[。！!？?\s]*$)|"
-    r"(?:[小秀九請]恩|9嗯)(?=[\s，,：:]*(?:幫我|請|今天|現在|明天|最近|告訴我|查|我想|可以|有什麼|有沒有|先|用|講|我叫|我是|休息|你休息)))"
-    r"(?=$|[\W\d]|[\u3400-\u9fff])"
-    r"|(?:hey|hi|hello)[\s,]+nova\b)[\s，,。.!！、:：？?]*", re.I,
+    r"(?:小[廣光]\s*同[學鞋雪靴]|曉[廣光]\s*同[學鞋雪靴]|"
+    r"xiao[\s-]*guang(?:[\s-]*tong[\s-]*xue)?)(?=$|[^A-Za-z]))"
+    r"[\s，,。.!！、:：？?]*",
+    re.I,
 )
 SLEEP = re.compile(
     r"^(?:(?:請|麻煩|你|妳|先|我)*"
@@ -149,6 +150,28 @@ NO_NEWS = {
     "nan": "這馬揣無通證實的報導，我先毋亂猜。",
     "en": "I couldn't verify enough details to give you a reliable update.",
 }
+NO_QUOTE = {
+    "zh": "我沒查到可以確認的股價，先不亂報數字。",
+    "yue": "我搵唔到可以確認嘅股價，唔亂報數字。",
+    "nan": "我揣無通確認的股價，先毋亂報數字。",
+    "en": "I couldn't confirm a stock price, so I won't guess a number.",
+}
+QUOTE_LOOKUP = {
+    "zh": "我查一下我的知識庫看看。",
+    "yue": "等我查下知識庫先。",
+    "nan": "我查一下知識庫看看。",
+    "en": "Let me check my knowledge base.",
+}
+_WEB_QUOTE = re.compile(
+    r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d{2}|未上市|沒有公開|not publicly|no public stock",
+    re.I,
+)
+
+
+def web_quote_usable(results):
+    """True when live search already contains a price or a not-listed statement."""
+    blob = " ".join(f"{item.get('title', '')} {item.get('snippet', '')}" for item in results or [])
+    return bool(_WEB_QUOTE.search(blob))
 
 
 def broad_trip(text):
@@ -279,6 +302,31 @@ def mostly_cjk(text):
 def is_followup_only(text):
     compact = COMPACT.sub("", text or "")
     return bool(MORE.fullmatch(compact) or SHORT.fullmatch(compact))
+
+
+def is_affirmation(text):
+    """Yes / 對的 / yeah yes. Punctuation is ignored, so「Yeah, yes.」still counts."""
+    compact = COMPACT.sub("", text or "")
+    return bool(re.fullmatch(
+        r"(?:對的?|對[啊呀]|是的?|是[啊呀]|沒錯的?|好的?|好[啊呀]|要|可以|"
+        r"(?:yes|yeah|yep|yup|ok|okay|sure|right|correct)+)",
+        compact, flags=re.I,
+    ))
+
+
+def is_confirmation_question(text):
+    return bool(re.search(r"did you mean|do you mean|mean to ask|是不是|對不對|要不要|你是指|你是說", text or "", re.I))
+
+
+def confirmed_weather_place(question):
+    """City named in a confirmation question, such as weather in Taipei."""
+    if not is_confirmation_question(question):
+        return ""
+    match = re.search(r"weather\s+in\s+([A-Za-z][A-Za-z .'-]{1,24})", question or "", re.I)
+    if match:
+        return match.group(1).strip(" .?？")
+    match = re.search(r"([\u3400-\u9fff]{2,8})的?天氣", question or "")
+    return match.group(1) if match else ""
 
 
 def _taipei_now():
@@ -436,18 +484,46 @@ def switch_only(text):
         r"廣東話|粵語|廣州話|中文|國語|普通話|華語|英文|英語|"
         r"台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|"
         r"mandarin|english|cantonese|taiwanese|hokkien|minnan|min nan|speak|switch|use|reply|answer|respond|please|in|吧|啊|呀|嗎|呢|了|喔|啦|好嗎|一下|"
-        r"那|然後|接著|並且|而且|跟我|問一下|告訴我|請問",
+        r"那|然後|接著|並且|而且|跟我|問一下|告訴我|請問|到|至|為|個|給|聽|\bto\b",
         "", rest, flags=re.I)
     return not COMPACT.sub("", rest)
 
 
+_SWITCH_BACKREF = re.compile(
+    r"剛才|剛剛|之前的?問題|上一題|頭先|再(?:說|講|答|回)(?:一次)?|那個問題|這個問題|"
+    r"\b(?:again|that question|the last|previous question|same question)\b",
+    re.I,
+)
+
+
+def switch_question(text):
+    """A new question spoken together with a language switch.
+
+    Empty when the user only changed language, or only pointed back at the
+    question that was just answered. That must not be asked again.
+    """
+    if not text or not requested_language(text) or switch_only(text):
+        return ""
+    rest = strip_language_request(text).strip(" ，,。.!！？?、")
+    if not rest or is_followup_only(rest):
+        return ""
+    if _SWITCH_BACKREF.search(rest):
+        topic = _SWITCH_BACKREF.sub("", rest)
+        topic = re.sub(r"回答|問題|一下|那個|這個|請|幫我|的", "", topic)
+        if len(COMPACT.sub("", topic)) < 2:
+            return ""
+    if len(COMPACT.sub("", rest)) < 2:
+        return ""
+    return rest
+
+
 async def _ack_switch_then_reply(session, text, voice, lang, style, speed):
-    """If the user switches language and also asks something, answer the remainder."""
-    remainder = strip_language_request(text)
+    """Say the language changed. Answer only a new question in the same sentence."""
     await session.say(voice, lang, "switch")
-    if remainder and not switch_only(text):
-        # Avoid stacking the language-switch sentence into the LLM prompt again.
-        await session.reply(remainder, voice, lang, style, speed)
+    remainder = switch_question(text)
+    if remainder:
+        # fresh=True: do not reuse the question that was already answered.
+        await session.reply(remainder, voice, lang, style, speed, fresh=True)
 
 
 def addressed_text(text):
@@ -500,6 +576,8 @@ class Conversation:
         self.news_query = ""
         self.news_waiting = False
         self.latest_question = ""
+        self.last_assistant = ""
+        self.confirmed_reply = ""
         self.answer_hold = 0.
         self.answered_held = False
         self.hold_floor = False
@@ -1161,13 +1239,21 @@ class Conversation:
         await self.say(voice, speak, "music_fetch")
         self.launch_fetch(plan, speak, "music")
 
-    async def reply(self, text, voice, lang, style, speed):
+    async def reply(self, text, voice, lang, style, speed, *, fresh=False):
         loop = asyncio.get_running_loop()
         queue = asyncio.Queue(maxsize=3)
         results = None
         research_query = None
         self.offline_preface = ""
         quick = self.memory.quick(text, lang)
+        # 「Yes」「Yeah, yes.」「對的」answers the question just asked. Do not ask it again.
+        if not self.armed and is_affirmation(text) and is_confirmation_question(self.last_assistant):
+            place_name = confirmed_weather_place(self.last_assistant)
+            if place_name:
+                text = f"weather in {place_name}"
+                quick = None
+            else:
+                self.confirmed_reply = self.last_assistant
         forget = bool(FORGET.fullmatch(text.strip(" 。！!.")))
         if forget:
             self.history.clear()
@@ -1194,8 +1280,9 @@ class Conversation:
                 answer=True)
             return
         compact = COMPACT.sub("", text)
-        previous = self.latest_question
-        short = is_followup_only(text)
+        # A language switch must not pull the question that was just answered.
+        previous = "" if fresh else self.latest_question
+        short = False if fresh else is_followup_only(text)
         # Only carry the previous question into memory/LLM for explicit follow-ups.
         if short and previous:
             focus = previous
@@ -1205,8 +1292,8 @@ class Conversation:
         follow = self.news_query and (
             (self.news_waiting and MORE.fullmatch(compact))
             or UPDATE.search(text) or (NEWS.search(text) and topic and news_topic(text).lower() == topic.lower()))
-        kind = ("news" if NEWS.search(text) or follow else "travel" if TRAVEL.search(text)
-                else "search" if SEARCH.search(text) else None)
+        kind = ("quote" if STOCK.search(text) else "news" if NEWS.search(text) or follow
+                else "travel" if TRAVEL.search(text) else "search" if SEARCH.search(text) else None)
         if quick:
             kind = None
         place = weather_place(text)
@@ -1285,6 +1372,15 @@ class Conversation:
         if JOKE_ASK.search(text):
             await self.speak_joke(voice, lang, speed)
             return
+        movie_line = self.knowledge.movie_speech(text, lang)
+        if movie_line:
+            quick = movie_line
+            kind = None
+            results = [{
+                "title": "知識庫電影",
+                "url": "knowledge://movie",
+                "snippet": movie_line,
+            }]
         if MUSIC_ASK.search(text):
             library = [track for track in self.music.tracks() if track.get("genre") != "news"]
             if library:
@@ -1355,8 +1451,8 @@ class Conversation:
                 quick = {"zh": f"我沒查到{place}的天氣。", "yue": f"我搵唔到{place}嘅天氣。",
                          "nan": f"我揣無{place}的天氣。",
                          "en": f"I couldn't find the weather for {place}."}[lang]
-        elif kind == "news" or (kind == "search" and self.brain.search_url):
-            query = self.news_query if follow else text
+        elif kind in ("news", "quote") or (kind == "search" and self.brain.search_url):
+            query = stock_query(text) if kind == "quote" else (self.news_query if follow else text)
             if kind == "news":
                 await self.stop_research()
             await self.status("searching")
@@ -1372,8 +1468,14 @@ class Conversation:
                 # Log only the exception type: HTTP errors can contain the spoken query.
                 LOG.warning("Live lookup unavailable (%s)", exc)
                 await self.perf(search=millis(lookup_started))
-                cached = self.knowledge.offline_answer(query, lang, kind=kind)
-                if cached:
+                if kind == "quote":
+                    results = []
+                    cached = None
+                else:
+                    cached = self.knowledge.offline_answer(query, lang, kind=kind)
+                if kind == "quote":
+                    pass
+                elif cached:
                     results = cached.get("results") or []
                     if cached.get("quick"):
                         quick = cached["quick"]
@@ -1389,6 +1491,15 @@ class Conversation:
                 self.news_query = query
                 self.more_until = time.monotonic() + 600
                 research_query = query
+            if kind == "quote" and not web_quote_usable(results):
+                spoken = self.knowledge.quote_speech(text, lang)
+                if spoken:
+                    quick = QUOTE_LOOKUP[lang] + spoken
+                    results = [{
+                        "title": "知識庫股價",
+                        "url": "knowledge://quote",
+                        "snippet": spoken,
+                    }]
         elif kind == "search":
             results = []
         elif kind == "travel" and not quick:
@@ -1401,6 +1512,8 @@ class Conversation:
                 {"title": item["title"], "url": item["url"]} for item in results])
         elif kind == "news":
             quick = NO_NEWS[lang]
+        elif kind == "quote" and not quick:
+            quick = NO_QUOTE[lang]
         if not self.output_pending:
             await self.status("thinking")
 
@@ -1425,7 +1538,14 @@ class Conversation:
         # The producer and audio worker run concurrently. Failure or barge-in
         # cancels both the token stream and any queued speech.
         user = {"role": "user", "content": text}
-        if lang == "en":
+        if self.confirmed_reply:
+            confirmed = self.confirmed_reply
+            self.confirmed_reply = ""
+            user["content"] = (
+                "The user said yes. Answer the confirmed request now. Do not ask any question. Request: "
+                + confirmed
+            )
+        elif lang == "en":
             user["content"] = (
                 "Reply in spoken English only. Do not use any Chinese characters. "
                 f"The user said: {text}"
@@ -1440,13 +1560,17 @@ class Conversation:
             await self.perf(stage="llm", queue=1 + self.orchestra.running)
             recall = None
             if kind != "news":
-                recall = {"name": self.memory.get("name"), "turns": self.memory.recall(focus)}
+                recall = {"name": self.memory.get("name"), "turns": [] if fresh else self.memory.recall(focus)}
                 await self.perf(retrieval=millis(start))
             first = True
             # Only inject the previous question for explicit follow-ups like「然後呢」.
             prior = previous if short and previous and previous != text else ""
             if lang == "en" and recall and recall.get("turns"):
                 recall["turns"] = [turn for turn in recall["turns"] if not mostly_cjk(turn.get("reply", ""))]
+            if recall and recall.get("turns"):
+                recall["turns"] = [
+                    turn for turn in recall["turns"] if not is_confirmation_question(turn.get("reply", ""))
+                ]
 
             async def read_stream():
                 async for token in self.brain.stream(
@@ -1555,7 +1679,9 @@ class Conversation:
             if research_query:
                 self.research = asyncio.create_task(self.deeper(research_query, lang, results))
                 self.news_waiting = True
-        if answer.strip() and not forget and not acknowledgment(answer):
+        if answer.strip():
+            self.last_assistant = answer.strip()
+        if answer.strip() and not forget and not acknowledgment(answer) and not is_confirmation_question(answer):
             self.pending_history = [user, {"role": "assistant", "content": answer.strip()}]
 
     async def unclear(self, seconds):
@@ -1616,7 +1742,7 @@ class Conversation:
                 await self.emit("end_audio", turn=self.epoch)
             else:
                 await self.idle()
-            await self.emit("notice", text="小安剛才沒能回覆，請再說一次。", kind="temporary")
+            await self.emit("notice", text="小廣同學剛才沒能回覆，請再說一次。", kind="temporary")
 
     async def turn(self, samples):
         try:
@@ -1741,7 +1867,7 @@ class Conversation:
                 await self.emit("end_audio", turn=self.epoch)
             else:
                 await self.idle(away=True)
-            await self.emit("notice", text="小安剛才沒能回覆，請再說一次。", kind="temporary")
+            await self.emit("notice", text="小廣同學剛才沒能回覆，請再說一次。", kind="temporary")
 
     async def close(self):
         if self.task and not self.task.done():

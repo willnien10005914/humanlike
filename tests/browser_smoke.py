@@ -37,7 +37,7 @@ def main(url, fixture, screenshot):
             expect(page.get_by_role("heading", name="旁聽中")).to_be_visible(timeout=12000)
             page.get_by_text("對話文字", exact=True).click()
             expect(page.get_by_role("log")).to_contain_text(re.compile("簡短|你是誰"), timeout=18000)
-            expect(page.get_by_role("log")).to_contain_text("小安", timeout=25000)
+            expect(page.get_by_role("log")).to_contain_text("小廣同學", timeout=25000)
             expect(page.get_by_role("heading", name="等待你說話")).to_be_visible(timeout=45000)
             if screenshot:
                 page.screenshot(path=screenshot, animations="disabled")

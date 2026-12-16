@@ -14,6 +14,44 @@ class KnowledgeTests(unittest.TestCase):
         self.store.close()
         self.folder.cleanup()
 
+    def test_quote_matches_company_and_market(self):
+        self.store.replace_category("quote", [
+            {
+                "title": "NVIDIA",
+                "body": "NVIDIA的股價是100.00美元。",
+                "place": "NVIDIA",
+                "payload": {
+                    "name": "NVIDIA", "kind": "stock", "public": True,
+                    "price": 100, "currency": "USD", "aliases": ["NVIDIA", "輝達"],
+                },
+            },
+            {
+                "title": "SpaceX",
+                "body": "SpaceX尚未上市，沒有公開股價。",
+                "place": "SpaceX",
+                "payload": {
+                    "name": "SpaceX", "kind": "private", "public": False,
+                    "aliases": ["SpaceX", "Space X"],
+                },
+            },
+            {
+                "title": "台灣加權指數",
+                "body": "台灣加權指數是20000點。",
+                "place": "台灣加權指數",
+                "payload": {
+                    "name": "台灣加權指數", "kind": "index", "public": True,
+                    "price": 20000, "currency": "TWD", "aliases": ["台灣股市", "台股"],
+                },
+            },
+        ])
+        nvidia = self.store.offline_answer("請查一下 nvidia 的股價", "zh", kind="quote")
+        self.assertIn("100.00", nvidia["quick"])
+        self.assertNotIn("沒有網路", nvidia["quick"])
+        spacex = self.store.quote_speech("請查一下space X的股價", "zh")
+        self.assertIn("尚未上市", spacex)
+        market = self.store.quote_speech("請查一下今天的股市", "zh")
+        self.assertIn("20000", market.replace(",", ""))
+
     def test_weather_rag_mentions_version(self):
         self.store.replace_category("weather", [{
             "title": "高雄天氣",
@@ -54,6 +92,37 @@ class KnowledgeTests(unittest.TestCase):
         self.assertIn("台南", travel["results"][0]["snippet"])
         joke = self.store.offline_answer("講個笑話", "zh", kind="joke")
         self.assertIn("電梯", joke["quick"])
+
+    def test_joke_prefers_user_language(self):
+        self.store.replace_category("joke", [
+            {"title": "en", "body": "The fish was afraid of getting hooked online.", "lang": "en"},
+            {"title": "zh", "body": "電梯很有禮貌，因為它總是請人先走。", "lang": "zh"},
+        ], refreshed_at="2026-12-14T08:00:00")
+        for _ in range(6):
+            spoken = self.store.offline_answer("講個笑話", "zh", kind="joke")["quick"]
+            self.assertIn("電梯", spoken)
+            self.assertNotIn("fish", spoken.lower())
+
+    def test_movie_speech_picks_market_or_year(self):
+        self.store.replace_category("movie", [
+            {
+                "title": "台灣上映",
+                "body": "台灣目前最賣座的新片是高寮大劫。",
+                "payload": {"market": "tw", "speech": {"zh": "台灣目前最賣座的新片是高寮大劫。"}},
+            },
+            {
+                "title": "2026",
+                "body": "2026年全球最賣座是蜘蛛人：重生日。",
+                "payload": {"market": "world", "speech": {"zh": "2026年全球最賣座是蜘蛛人：重生日。"}},
+            },
+        ], refreshed_at="2026-12-15T22:00:00")
+        taiwan = self.store.movie_speech("台灣最近有什麼電影上映", "zh")
+        self.assertIn("高寮大劫", taiwan)
+        self.assertNotIn("蜘蛛人", taiwan)
+        year = self.store.movie_speech("2026最紅的電影", "zh")
+        self.assertIn("蜘蛛人", year)
+        self.assertNotIn("高寮大劫", year)
+        self.assertIsNone(self.store.movie_speech("今天天氣如何", "zh"))
 
     def test_as_of_formatting(self):
         self.assertEqual(format_as_of("2026-12-14T07:05:00"), "12月14日7點05分")

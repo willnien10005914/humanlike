@@ -12,7 +12,7 @@ from pathlib import Path
 from memory import terms
 
 
-CATEGORIES = ("weather", "news", "joke", "travel", "tech", "music")
+CATEGORIES = ("weather", "news", "joke", "travel", "tech", "music", "quote", "movie")
 DEFAULT_PATH = Path(__file__).parent / ".runtime" / "knowledge" / "store.sqlite"
 
 # Keep aliases local so the cache agent does not import sherpa via engines.
@@ -38,7 +38,19 @@ _NEWS_ASK = re.compile(r"新聞|頭條|快訊|時事|\bnews\b|\bheadlines?\b", r
 _TECH_ASK = re.compile(r"科技|技術|AI|人工智慧|晶片|半導體|台積電|\btech\b|\bAI\b|\bsemiconductor\b", re.I)
 _TRAVEL_ASK = re.compile(r"旅遊|旅行|景點|去哪|推薦.*玩|\btravel\b|\btrip\b|\bvacation\b", re.I)
 _JOKE_ASK = re.compile(r"笑話|\bjokes?\b", re.I)
+_MOVIE_ASK = re.compile(
+    r"電影|院線|上映|票房|戲院|電影院|最紅的片|最賣座|"
+    r"\b(?:movies?|films?|box office|now playing|in theaters)\b",
+    re.I,
+)
 _MUSIC_ASK = re.compile(r"流行歌|熱門歌|推薦歌|歌單|歌曲|\b(?:pop|hit|song|music|chart)s?\b", re.I)
+_QUOTE_FILLER = re.compile(
+    r"請問|請你|請|幫我|幫忙|可以|能不能|查一下|查一查|查詢|查|看一下|看|告訴|說說|說|講|"
+    r"現在|今天|今日|最新|目前|多少|如何|怎麼樣|的|嗎|呢|啊|吧|一下|是多少|"
+    r"股價|股市|股票|報價|市值|收盤|開盤|指數|"
+    r"\b(?:please|look|up|check|what|is|the|price|stock|share|of|for|now|today)\b",
+    re.I,
+)
 _RAIN_CODES = {51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99}
 _CONDITIONS = {
     0: {"zh": "晴天", "yue": "天晴", "nan": "好天", "en": "clear"},
@@ -114,6 +126,76 @@ def cached_weather_line(info, lang):
     dry = "" if raining else "，沒有下雨"
     extra = f"，降雨量 {amount} 毫米" if raining and rain_mm >= 0.1 else ""
     return f"{place}現在 {temp} 度，{sky}{dry}{extra}。"
+
+
+def _payload(row):
+    try:
+        data = json.loads(row.get("payload") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _movie_line(row, lang):
+    speech = _payload(row).get("speech") or {}
+    if isinstance(speech, dict) and speech.get(lang):
+        return str(speech[lang])
+    if lang in ("yue", "nan") and isinstance(speech, dict) and speech.get("zh"):
+        return str(speech["zh"])
+    return (row.get("body") or "").strip()
+
+
+def _alias_in(text, alias):
+    alias = (alias or "").strip()
+    if len(alias) < 2:
+        return False
+    if re.search(r"[\u3400-\u9fff]", alias):
+        return alias in (text or "")
+    return re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", text or "", re.I) is not None
+
+
+def _match_quote(rows, text):
+    found = []
+    for row in rows:
+        aliases = [row.get("title") or "", row.get("place") or ""]
+        aliases.extend(_payload(row).get("aliases") or [])
+        for alias in aliases:
+            if _alias_in(text, alias):
+                found.append((len(re.sub(r"\s+", "", alias)), row))
+    if not found:
+        return None
+    return max(found, key=lambda item: item[0])[1]
+
+
+def _speak_quote(row, lang):
+    data = _payload(row)
+    name = data.get("name") or row.get("title") or ""
+    if data.get("kind") == "private" or data.get("public") is False:
+        return {
+            "zh": f"{name}尚未上市，沒有公開股價。",
+            "yue": f"{name}未上市，冇公開股價。",
+            "nan": f"{name}猶未上市，無公開股價。",
+            "en": f"{name} is not publicly traded, so there is no stock price.",
+        }.get(lang, f"{name}尚未上市，沒有公開股價。")
+    price = float(data.get("price") or 0)
+    if data.get("kind") == "index":
+        shown = f"{price:,.0f}" if price >= 100 else f"{price:,.2f}"
+        return {
+            "zh": f"{name}是{shown}點。",
+            "yue": f"{name}係{shown}點。",
+            "nan": f"{name}是{shown}點。",
+            "en": f"{name} is at {shown} points.",
+        }.get(lang, f"{name}是{shown}點。")
+    currency = str(data.get("currency") or "USD")
+    unit = {"USD": "美元", "TWD": "台幣", "JPY": "日圓", "KRW": "韓元"}.get(currency, currency)
+    shown = f"{price:,.2f}"
+    if lang == "en":
+        return f"{name} is at {shown} {currency}."
+    if lang == "yue":
+        return f"{name}嘅股價係{shown}{unit}。"
+    if lang == "nan":
+        return f"{name}的股價是{shown}{unit}。"
+    return f"{name}的股價是{shown}{unit}。"
 
 
 class Knowledge:
@@ -257,6 +339,8 @@ class Knowledge:
     def guess_category(self, text, kind=None):
         if kind in CATEGORIES:
             return kind
+        if kind == "movie" or _MOVIE_ASK.search(text or ""):
+            return "movie"
         if kind == "search":
             if _TECH_ASK.search(text or ""):
                 return "tech"
@@ -265,6 +349,8 @@ class Knowledge:
             if _TRAVEL_ASK.search(text or ""):
                 return "travel"
             return "tech"
+        if kind == "quote":
+            return "quote"
         if kind == "weather" or _WEATHER_ASK.search(text or ""):
             return "weather"
         if _JOKE_ASK.search(text or ""):
@@ -284,9 +370,15 @@ class Knowledge:
         if category == "weather":
             hits = self.search(text, category="weather", place=place or "", limit=2)
         elif category == "joke":
+            want = "en" if lang == "en" else "zh"
             hits = [dict(row) for row in self.db.execute(
-                "SELECT * FROM docs WHERE category=? ORDER BY id DESC LIMIT 24", ("joke",)
+                "SELECT * FROM docs WHERE category=? AND lang=? ORDER BY id DESC LIMIT 80",
+                ("joke", want),
             ).fetchall()]
+            if not hits:
+                hits = [dict(row) for row in self.db.execute(
+                    "SELECT * FROM docs WHERE category=? ORDER BY id DESC LIMIT 80", ("joke",)
+                ).fetchall()]
             hits = [random.choice(hits)] if hits else []
         else:
             hits = self.search(text, category=category, limit=3)
@@ -303,6 +395,64 @@ class Knowledge:
         except json.JSONDecodeError:
             return {}
 
+    def quote_rows(self):
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM docs WHERE category=? ORDER BY id", ("quote",)
+        ).fetchall()]
+
+    def quote_speech(self, text, lang="zh"):
+        """Spoken price from the quote table, or None when this name is not stored."""
+        rows = self.quote_rows()
+        if not rows:
+            return None
+        hit = _match_quote(rows, text or "")
+        if hit:
+            return _speak_quote(hit, lang)
+        rest = _QUOTE_FILLER.sub("", text or "")
+        rest = re.sub(r"\s+", "", rest)
+        if len(rest) >= 2:
+            return None
+        indexes = [row for row in rows if _payload(row).get("kind") == "index"]
+        if not indexes:
+            return None
+        return "".join(_speak_quote(row, lang) for row in indexes)
+
+    def movie_rows(self):
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM docs WHERE category=? ORDER BY id", ("movie",)
+        ).fetchall()]
+
+    def movie_speech(self, text, lang="zh"):
+        """Spoken now-playing or 2026 box-office line, or None when this is not a movie question."""
+        if not _MOVIE_ASK.search(text or ""):
+            return None
+        rows = self.movie_rows()
+        if not rows:
+            return None
+        want_year = bool(re.search(r"2026|今年|最紅|最賣座|最高|票房榜|top gross|biggest", text or "", re.I))
+        markets = []
+        if re.search(r"台灣|臺灣|\btaiwan\b", text or "", re.I):
+            markets.append("tw")
+        if re.search(r"韓國|南韓|\bkorea\b", text or "", re.I):
+            markets.append("kr")
+        if re.search(r"日本|\bjapan\b", text or "", re.I):
+            markets.append("jp")
+        if re.search(r"美國|好萊塢|荷里活|\b(?:us|u\.s\.|america|hollywood)\b", text or "", re.I):
+            markets.append("us")
+        if not markets and not want_year:
+            markets = ["tw", "us", "kr", "jp"]
+            want_year = True
+        chosen = []
+        if want_year:
+            chosen.extend(row for row in rows if _payload(row).get("market") == "world")
+        for market in markets:
+            chosen.extend(row for row in rows if _payload(row).get("market") == market)
+        if not chosen:
+            chosen = rows[:1]
+        parts = [_movie_line(row, lang) for row in chosen]
+        spoken = "".join(part for part in parts if part)
+        return spoken or None
+
     def speak_weather(self, hit, lang, place):
         data = self.weather_payload(hit)
         if {"temperature", "code"} <= data.keys():
@@ -317,6 +467,34 @@ class Knowledge:
 
     def offline_answer(self, text, lang="zh", *, kind=None, place=""):
         """Build a spoken offline reply. Returns None when the store has nothing useful."""
+        if kind == "movie" or _MOVIE_ASK.search(text or ""):
+            spoken = self.movie_speech(text, lang)
+            if not spoken:
+                return None
+            return {
+                "category": "movie",
+                "quick": spoken,
+                "results": [{
+                    "title": "知識庫電影",
+                    "url": "knowledge://movie",
+                    "snippet": spoken,
+                }],
+                "as_of": self.refreshed_at(),
+            }
+        if kind == "quote":
+            spoken = self.quote_speech(text, lang)
+            if not spoken:
+                return None
+            return {
+                "category": "quote",
+                "quick": spoken,
+                "results": [{
+                    "title": "知識庫股價",
+                    "url": "knowledge://quote",
+                    "snippet": spoken,
+                }],
+                "as_of": self.refreshed_at(),
+            }
         if self.count() == 0:
             return None
         category, hits = self.retrieve_for(text, lang, kind=kind, place=place)

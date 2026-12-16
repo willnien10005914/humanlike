@@ -15,25 +15,25 @@ try {
   }
 } catch { /* private mode */ }
 const labels = {
-  offline: ["準備通話", "進入通話後，說「小安」就能開始聊天。"],
+  offline: ["準備通話", "進入通話後，說「小廣同學」就能開始聊天。"],
   connecting: ["連線中", "正在準備麥克風，並連到 Jetson。"],
   reconnecting: ["連線中斷 · 正在重連", "斷線時的話不會送出，連回來後請再說一次。"],
-  standby: ["旁聽中", "要跟我說話時，叫我「小安」。"],
+  standby: ["旁聽中", "要跟我說話時，叫我「小廣同學」。"],
   ready: ["等待你說話", "這一輪可以直接接著說，不用再叫我。"],
   listening: ["聆聽中", "你可以自然地說話，不用按住按鈕。"],
-  thinking: ["思考中", "仍在收音；球體與下方波形會隨音量跳動。小安正在組織回覆。"],
+  thinking: ["思考中", "仍在收音；球體與下方波形會隨音量跳動。小廣同學正在組織回覆。"],
   playing: ["播放中", "這段會播完。要中途停，按「說停止」後說「請停止」。"],
   searching: ["查資料中", "仍在收音；球體與下方波形會隨音量跳動。"],
-  speaking: ["小安說話中", "你可以直接插話。"],
-  muted: ["麥克風已靜音", "取消靜音後，說「小安」重新開始。"],
+  speaking: ["小廣同學說話中", "你可以直接插話。"],
+  muted: ["麥克風已靜音", "取消靜音後，說「小廣同學」重新開始。"],
 };
 const attentionHints = {
-  wake: "還沒喚醒，或對話視窗已結束。說「小安」就能開始。",
-  semantic: "不用叫名字，小安會判斷這句話是否是對它說的。",
-  direct: "直接對話已開啟；小安不會過濾旁人談話。",
-  other: "這句聽起來像是在跟別人說話。可以叫「小安」來確認。",
+  wake: "還沒喚醒，或對話視窗已結束。說「小廣同學」就能開始。",
+  semantic: "不用叫名字，小廣同學會判斷這句話是否是對它說的。",
+  direct: "直接對話已開啟；小廣同學不會過濾旁人談話。",
+  other: "這句聽起來像是在跟別人說話。可以叫「小廣同學」來確認。",
   unclear: "剛才沒有聽清楚，請靠近麥克風再試一次。",
-  paused: "小安已暫停回覆。說「小安」可以繼續。",
+  paused: "小廣同學已暫停回覆。說「小廣同學」可以繼續。",
 };
 let call = null;
 let lastLine = null;
@@ -310,7 +310,7 @@ function paintLine(type, text, turn) {
     const row = document.createElement("p"), who = document.createElement("span");
     const span = document.createElement("span");
     who.className = "speaker";
-    who.textContent = type === "user" ? "你" : "小安";
+    who.textContent = type === "user" ? "你" : "小廣同學";
     row.append(who, span);
     transcript.append(row);
     lastLine = {type, turn, span};
@@ -469,8 +469,8 @@ function receive(c, event) {
       state(c.hasMic ? "standby" : "ready");
       if (!c.hasMic && !reconnect) {
         message(c.hasSpeaker
-          ? "目前無麥克風，可用下方打字與小安對話（回覆仍會播音）。"
-          : "目前無麥克風／喇叭，可用下方打字與小安對話（回覆只顯示文字）。");
+          ? "目前無麥克風，可用下方打字與小廣同學對話（回覆仍會播音）。"
+          : "目前無麥克風／喇叭，可用下方打字與小廣同學對話（回覆只顯示文字）。");
         byId("hint").textContent = "打字模式：在下方輸入問題後按送出。";
       } else if (reconnect) {
         message(c.language === "en" ? "Reconnected. Please say that again." : "已重新連線，剛才未送出的話請再說一次。");

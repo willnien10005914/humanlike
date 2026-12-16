@@ -63,27 +63,64 @@ Recognized = namedtuple("Recognized", "text event")
 Voice = namedtuple("Voice", "embedding db seconds")
 
 # Opener tags: p=polite, h=happy, a=annoyed, s=sad.
+# Full sentences, not single syllables. A short「嗯」ends before the answer is ready and sounds cut off.
 FILLERS = {
     # Keep nan/yue phrases TTS-safe (MMS / VITS reject some particles or lone hums).
     "nan": (
-        ("好。", "ph"), ("我想一下。", "ps"), ("哦。", "pha"), ("好啦。", "ha"),
-        ("唉。", "as"), ("稍等。", "ph"), ("等我一下。", "ps"), ("知影矣。", "ph"),
-        ("好，收到。", "ph"), ("嗯，想一下。", "psa"),
+        ("好，我想一下。", "ps"),
+        ("等我一下，我先想。", "ph"),
+        ("知影矣，等我一下。", "ph"),
+        ("好，收到，等我一下。", "pa"),
+        ("我想一下閣共你講。", "ps"),
+        ("好，知影矣，請等我一下。", "ph"),
+        ("這個我想一下。", "hs"),
+        ("好，等我一下就好。", "ha"),
+        ("唉，等我一下，我想想。", "as"),
+        ("唉，知影矣，我閣確認一下。", "as"),
+        ("我想一下，無要緊。", "sa"),
+        ("知影矣，我慢慢想一下。", "ps"),
     ),
     "yue": (
-        ("好。", "ph"), ("我想吓。", "ps"), ("哦。", "pha"), ("得喇。", "ha"),
-        ("唉。", "as"), ("等陣。", "ph"), ("等我一下。", "ps"), ("明白。", "ph"),
-        ("好，收到。", "ph"), ("嗯，諗下。", "psa"),
+        ("好，我想吓先。", "ps"),
+        ("等我一下，我睇下先。", "ph"),
+        ("知道喇，等我一陣。", "ph"),
+        ("OK，等我一下。", "pa"),
+        ("我想一下再話你知。", "ps"),
+        ("好，知道喇，等陣先。", "ph"),
+        ("哇，呢個我想吓。", "hs"),
+        ("太好啦，等我一下。", "ha"),
+        ("唉，等我一下，我想吓。", "as"),
+        ("唉，知道喇，我再確認下。", "as"),
+        ("等我諗下先。", "sa"),
+        ("知道喇，我慢慢諗下。", "ps"),
     ),
     "zh": (
-        ("OK。", "ph"), ("我想一下。", "ps"), ("好的。", "ph"), ("嗯嗯。", "psa"),
-        ("哦。", "pha"), ("嗯。", "ps"), ("好。", "ha"), ("稍等。", "ph"),
-        ("嗯，想一下。", "ps"), ("哦～", "has"),
+        ("好的，我想一下。", "ps"),
+        ("等我一下，我先看看。", "ph"),
+        ("知道了，我來想一下。", "ph"),
+        ("OK，等我一下。", "pa"),
+        ("嗯，我想一下再告訴你。", "ps"),
+        ("好，知道了，請等我一下。", "ph"),
+        ("哇，這個我想一下。", "hs"),
+        ("太好了，等我一下就好。", "ha"),
+        ("唉，等我一下，我想想。", "as"),
+        ("唉，知道了，我再確認一下。", "as"),
+        ("嗯，讓我想一下。", "sa"),
+        ("知道了，我慢慢想一下。", "ps"),
     ),
     "en": (
-        ("OK.", "ph"), ("Let me think.", "ps"), ("Got it.", "ph"), ("Mm-hm.", "psa"),
-        ("Oh.", "pha"), ("Hmm.", "ps"), ("Sure.", "ha"), ("One sec.", "ph"),
-        ("Thinking.", "ps"), ("Oh~", "has"),
+        ("Yes, let me think.", "ps"),
+        ("Okay, give me a moment.", "ph"),
+        ("Got it. Let me think.", "ph"),
+        ("OK, one moment please.", "pa"),
+        ("Yes, let me think about that.", "ps"),
+        ("Alright, I know. One second.", "ph"),
+        ("Oh nice, let me think.", "hs"),
+        ("Sure, give me a second.", "ha"),
+        ("Ugh, hold on, let me think.", "as"),
+        ("Yeah, I know. Let me check.", "as"),
+        ("Hmm, yes, let me think.", "sa"),
+        ("Got it. I'll think it through.", "ps"),
     ),
 }
 TAGS = {"p": "polite", "h": "happy", "a": "annoyed", "s": "sad"}
@@ -412,6 +449,18 @@ class Speech:
 
 
 NEWS = re.compile(r"新聞|頭條|快訊|時事|最新消息|有什麼消息|最近.{0,8}消息|台積電|\b(?:news|headlines?)\b", re.I)
+STOCK = re.compile(
+    r"股價|股市|股票|報價|市值|收盤|開盤|"
+    r"\b(?:stock(?:\s+price)?|share\s+price|ticker|market\s+cap)\b",
+    re.I,
+)
+_STOCK_NOISE = re.compile(
+    r"請問|請你|請|幫我|幫忙|可以|能不能|查一下|查一查|查詢|查|看一下|看|告訴|說說|說|講|"
+    r"現在|今天|今日|最新|目前|多少|幾多|如何|怎麼樣|怎樣|的|嗎|呢|啊|吧|一下|是多少|"
+    r"股價|股市|股票|報價|市值|收盤價|開盤價|收盤|開盤|"
+    r"\b(?:please|look|up|check|what|whats|what's|is|the|a|price|stock|share|of|for|now|today|current)\b",
+    re.I,
+)
 _TOPIC_NOISE = re.compile(
     r"請問|請你|請|幫我|幫忙|可以|能不能|你|我|想|要|查詢|查一下|查一查|查|搜尋|找|看一下|看|告訴|說說|說|講|"
     r"今天|今日|現在|最近|最新|目前|有什麼|有哪些|有沒有|什麼|哪些|關於|的|新聞|頭條|快訊|時事|消息|嗎|呢|啊|吧|一下|"
@@ -419,6 +468,14 @@ _TOPIC_NOISE = re.compile(
     r"recent|current|news|headlines?|about|on|of|for|search|look|up|find|check|top|stories|story)\b|[?？!！。,.，、~～]",
     re.I,
 )
+
+
+def stock_query(text):
+    """Ask the web for a price. A bare market question uses the Taiwan index."""
+    name = re.sub(r"\s+", " ", _STOCK_NOISE.sub(" ", text or "")).strip(" ，,.")
+    if len(name) < 2:
+        return "台灣加權股價指數 今日股價"
+    return f"{name} stock price 股價"
 
 
 def news_topic(text):
@@ -461,7 +518,7 @@ _WEATHER_ASK = re.compile(
     re.I,
 )
 _WEATHER_FILLER = re.compile(
-    r"小安|請問|請你|請|幫我|幫忙|可以|能不能|你|我|想|要|知道|告訴|說說|說|講|查一下|查一查|查詢|查|"
+    r"小廣同學|小光同學|小廣|小光|小安|請問|請你|請|幫我|幫忙|可以|能不能|你|我|想|要|知道|告訴|說說|說|講|查一下|查一查|查詢|查|"
     r"看一下|看|今天|今日|現在|目前|而家|最近|明天|後天|週末|這週末|的|嗎|呢|啊|吧|呀|如何|怎麼樣|怎樣|怎麼|會不會|會唔會|"
     r"是不是|有沒有|有冇|一下|好嗎|多少|幾多|幾度|什麼|甚麼|聊聊|聊天|我們|你們|那個|這個|"
     r"呃|嗯|欸|哎|哦|噢|"
@@ -783,15 +840,16 @@ class Brain:
         if lang == "en":
             # Keep this prompt free of Chinese examples. Smaller models copy those and answer in Chinese.
             system = (
-                "You are Xiao An, a voice assistant. The user may speak Chinese, Cantonese, or Taiwanese. "
+                "You are Xiao Guang, a voice assistant. The user may speak Chinese, Cantonese, or Taiwanese. "
                 "You must still reply only in spoken English. Do not output any Chinese characters. "
                 f"Speaking style: {tone}. Use 1 to 3 short sentences, under 55 words. "
-                "Answer the latest sentence directly. No markdown, emojis, or URLs. "
+                "Answer the latest sentence directly. Never ask a confirmation or follow-up question. "
+                "If the city is missing, assume Taipei and answer. No markdown, emojis, or URLs. "
                 "If recalled turns or search excerpts are in another language, still answer in English."
             )
         else:
             system = (
-                f"You are 小安, a voice assistant. Reply in {language}. Speaking style: {tone}. "
+                f"You are 小廣同學, a voice assistant. Reply in {language}. Speaking style: {tone}. "
                 f"Use 1–4 short, complete spoken sentences with punctuation, in total under 120 Chinese characters. "
                 "Answer directly and completely. Choose a reasonable default if unspecified. "
                 "No follow-up questions, and never ask permission before answering "
@@ -829,7 +887,22 @@ class Brain:
         if memory and kind != "news":
             system += "\nLocal recall (only use if relevant, newest first): " + json.dumps(
                 {"name": memory.get("name"), "turns": memory.get("turns")}, ensure_ascii=False)
-        if kind == "news":
+        if kind == "quote":
+            system = {
+                "zh": "這是股價查詢，不要講新聞，也不要做成科技或國際新聞摘要。用台灣國語，最多兩句。"
+                      "摘錄裡有價格才說公司、幣別和數字。公司未上市就說沒有公開股價。"
+                      "摘錄沒有數字就說查不到，絕對不要自己編價格。",
+                "yue": "呢個係股價查詢，唔好講新聞。摘錄有價先講公司、幣別同數字。未上市就講冇公開股價。冇數字就話查唔到，唔好估。",
+                "nan": "這是股價查詢，毋通講新聞。摘錄有價格才講公司、幣別佮數字。未上市就講無公開股價。無數字就講揣無，毋通亂編。",
+                "en": "This is a stock-price question, not a news briefing. If an excerpt has a price, say the company, currency, and number. "
+                      "If the company is not public, say there is no public stock price. If no number is present, say you could not confirm it. "
+                      "Do not invent a price. Two short sentences.",
+            }[lang]
+            question = messages[-1]["content"][:160] if messages else ""
+            excerpts = [x["snippet"][:220] for x in (results or [])[:3]]
+            messages = [{"role": "user", "content": json.dumps(
+                {"question": question, "excerpts": excerpts}, ensure_ascii=False)}]
+        elif kind == "news":
             system = {
                 "zh": "像跟朋友聊天，用台灣國語講重點。有兩則時，第一句只講科技，第二句只講國際；少一則就略過。不要標題、娛樂、評論、提問或人名，限70字。",
                 "yue": "你係香港人，用自然廣東話講重點。有兩則就先講科技，再講國際。唔好列點、讀標題、評論、提問或者人名。",

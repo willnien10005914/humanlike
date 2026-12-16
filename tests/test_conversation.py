@@ -10,10 +10,11 @@ import numpy as np
 
 import attention
 from conversation import (
-    Conversation, DATE_ASK, addressed_text, calendar_reply, mostly_cjk, polish, requested_language,
-    split_phrase, strip_language_request, switch_only, wants_media_stop, wants_stop,
+    Conversation, DATE_ASK, addressed_text, calendar_reply, confirmed_weather_place, is_affirmation,
+    mostly_cjk, polish, requested_language,
+    split_phrase, strip_language_request, switch_only, switch_question, wants_media_stop, wants_stop,
 )
-from engines import FILLERS, PROMPTS, VOICES, Clip, Offline, Recognized, Voice, news_topic
+from engines import FILLERS, PROMPTS, STOCK, VOICES, Clip, Offline, Recognized, Voice, news_topic, stock_query
 from knowledge import Knowledge
 from memory import Memory, friend_name, introduction
 
@@ -133,7 +134,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.say("可以幫我一個忙嗎？")
         self.assertEqual(self.session.state, "standby")
         self.assertFalse(self.wire.of("user"))
-        await self.say("嗨，小安！")
+        await self.say("嗨，小廣同學！")
         self.assertEqual(self.session.state, "speaking")
         self.assertTrue(self.wire.of("end_audio"))
         await self.session.control({"type": "played", "turn": self.session.epoch})
@@ -145,19 +146,19 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_voice_language_search_and_unique_turn_ids(self):
         await self.session.control({"type": "voice", "value": "male"})
-        await self.say("小安，用英文回答，幫我查一下最新新聞")
+        await self.say("小廣同學，用英文回答，幫我查一下最新新聞")
         self.assertEqual(self.session.language, "en")
         self.assertTrue(self.wire.of("sources"))
         self.assertIn(b"\x10\x20", [a["pcm"] for a in self.wire.of("audio")])
         self.assertNotIn("?", self.wire.of("assistant")[-1]["text"])
         await self.session.control({"type": "played", "turn": self.session.epoch})
-        await self.say("小安，切換到中文")
+        await self.say("小廣同學，切換到中文")
         self.assertEqual(self.session.language, "zh")
         self.assertEqual([x["turn"] for x in self.wire.of("begin")], [1, 2])
 
     async def test_barge_in_aborts_model_and_audio(self):
         self.b.blocked = asyncio.Event()
-        self.s.text = "小安，你是誰"
+        self.s.text = "小廣同學，你是誰"
         self.session.task = asyncio.create_task(self.session.turn(np.zeros(512, dtype=np.float32)))
         await asyncio.wait_for(self.b.started.wait(), 1)
         await self.session.interrupt()
@@ -169,7 +170,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_filler_when_inference_is_slow(self):
         self.b.blocked = blocker = asyncio.Event()
-        self.s.text = "小安，你是誰"
+        self.s.text = "小廣同學，你是誰"
 
         async def slow_stream(*_, **_options):
             await blocker.wait()
@@ -221,10 +222,48 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.wire.of("attention")[-1]["reason"], "addressed")
         self.assertEqual(self.wire.of("user")[-1]["text"], "請問5加3等於多少？")
 
+    async def test_stock_price_searches_web_not_news(self):
+        self.assertTrue(STOCK.search("請查一下space X的股價"))
+        self.assertIn("space X", stock_query("請查一下space X的股價"))
+        self.assertIn("stock price", stock_query("請查一下space X的股價"))
+        self.assertIn("台積電", stock_query("請查一下台積電的股價"))
+        self.assertIn("加權", stock_query("請查一下今天的股市"))
+        seen = []
+
+        async def lookup(kind, text, lang):
+            seen.append((kind, text))
+            return [{"url": "https://example.test/quote", "title": text, "snippet": "SpaceX is not publicly traded."}]
+
+        self.b.lookup = lookup
+        await self.say("小廣同學，請查一下space X的股價")
+        self.assertEqual(seen[0][0], "quote")
+        self.assertIn("space X", seen[0][1])
+        self.assertNotEqual(seen[0][0], "news")
+        await self.say("小廣同學，幫我查台積電的新聞。")
+        self.assertIn("news", [kind for kind, _ in seen[1:]])
+
+    async def test_stock_uses_knowledge_when_web_has_no_price(self):
+        self.knowledge.replace_category("quote", [{
+            "title": "NVIDIA",
+            "body": "NVIDIA的股價是100.00美元。",
+            "place": "NVIDIA",
+            "payload": {
+                "name": "NVIDIA", "kind": "stock", "public": True,
+                "price": 100, "currency": "USD", "aliases": ["NVIDIA", "輝達"],
+            },
+        }])
+        self.b.offline = True
+        self.b.streamed = False
+        await self.say("小廣同學，請查一下 nvidia 的股價")
+        spoken = self.wire.of("assistant")[-1]["text"]
+        self.assertIn("知識庫", spoken)
+        self.assertIn("100.00", spoken)
+        self.assertFalse(self.b.streamed)
+
     async def test_news_offline_replies_with_funny_line_without_calling_the_model(self):
         self.b.offline = True
         self.b.streamed = False
-        await self.say("小安，今天有什麼新聞？")
+        await self.say("小廣同學，今天有什麼新聞？")
         self.assertEqual(self.b.kind, "news")
         self.assertFalse(self.b.streamed)
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("offline"))
@@ -248,7 +287,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             yield "根據快取，台積電有製程更新。"
 
         with patch.object(self.b, "stream", stream):
-            await self.say("小安，今天有什麼新聞？")
+            await self.say("小廣同學，今天有什麼新聞？")
         text = self.wire.of("assistant")[-1]["text"]
         self.assertIn("沒有網路", text)
         self.assertIn("知識是到", text)
@@ -260,7 +299,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             "title": "快訊",
             "body": "測試。",
         }], refreshed_at="2026-12-14T15:26:00")
-        await self.say("小安，你的知識庫版本是什麼？")
+        await self.say("小廣同學，你的知識庫版本是什麼？")
         text = self.wire.of("assistant")[-1]["text"]
         self.assertIn("15點26分", text)
         self.assertIn("知識庫", text)
@@ -279,7 +318,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             raise Offline("ClientConnectorError")
 
         self.b.weather = weather
-        await self.say("小安，台北現在天氣如何？")
+        await self.say("小廣同學，台北現在天氣如何？")
         text = self.wire.of("assistant")[-1]["text"]
         self.assertIn("沒有網路", text)
         self.assertIn("22", text)
@@ -289,7 +328,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.b.accepted = False
         mine, other = np.eye(8, dtype=np.float32)[0], np.eye(8, dtype=np.float32)[1]
         self.s.embedding, self.s.seconds = mine, 2.
-        await self.say("小安，介紹一下你自己")
+        await self.say("小廣同學，介紹一下你自己")
         await self.session.control({"type": "played", "turn": self.session.epoch})
         self.assertIsNotNone(self.session.profile.vector)
         await self.say("那我們聊聊天氣吧")
@@ -304,7 +343,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
     async def test_noise_or_crowd_gets_unclear_reply_but_standby_stays_silent(self):
         await self.say("")
         self.assertFalse(self.wire.of("audio"))
-        await self.say("小安")
+        await self.say("小廣同學")
         await self.session.control({"type": "played", "turn": self.session.epoch})
         before = len(self.wire.of("audio"))
         self.s.text, self.s.event, self.s.seconds = "啦啦", "BGM", 3.
@@ -331,10 +370,10 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(a != b for a, b in zip(picks, picks[1:])))
 
     async def test_cantonese_pause_and_resume(self):
-        await self.say("小安，請用廣東話回答。")
+        await self.say("小廣同學，請用廣東話回答。")
         self.assertEqual(self.session.language, "yue")
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
-        await self.say("小安，講個笑話。")
+        await self.say("小廣同學，講個笑話。")
         self.assertEqual(self.s.lang, "yue")
         for pause in ["妳休息一下，我們跟別人聊天。", "先等一下，我不要回話。", "先不用回答", "先旁聽"]:
             before = len(self.wire.of("audio"))
@@ -344,12 +383,12 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             await self.say("我叫別人")
             self.assertEqual(len(self.wire.of("audio")), before)
             self.assertFalse(self.session.memory.get("name"))
-            await self.say("小安")
+            await self.say("小廣同學")
             self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("resume"))
             self.assertFalse(self.session.sleeping)
-        await self.say("小安，我叫小明。")
+        await self.say("小廣同學，我叫小明。")
         self.b.streamed = False
-        await self.say("小安，唔好講廣東話，用中文回答。")
+        await self.say("小廣同學，唔好講廣東話，用中文回答。")
         self.assertEqual(self.session.language, "zh")
         self.assertEqual(self.session.memory.get("name"), "小明")
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
@@ -368,37 +407,73 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requested_language("用中文回答"), "zh")
         self.assertEqual(requested_language("用英文回答"), "en")
         self.assertEqual(requested_language("please reply in english"), "en")
+        self.assertTrue(is_affirmation("Yes."))
+        self.assertTrue(is_affirmation("Yeah, yes."))
+        self.assertTrue(is_affirmation("對的"))
+        self.assertFalse(is_affirmation("今天天氣如何"))
+        self.assertEqual(
+            confirmed_weather_place("Did you mean to ask about the weather in Taipei?"),
+            "Taipei",
+        )
         self.assertTrue(switch_only("please reply in english"))
         self.assertFalse(switch_only("please reply in english, what is two plus two"))
+        self.assertTrue(switch_only("請切換到英文"))
+        self.assertTrue(switch_only("switch to english"))
+        self.assertEqual(switch_question("請切換到英文"), "")
+        self.assertEqual(switch_question("用英文再說一次剛才的問題"), "")
+        self.assertIn("二加二", switch_question("用英文回答，二加二是多少"))
         self.assertTrue(mostly_cjk("今天天氣很好。"))
         self.assertFalse(mostly_cjk("The weather is nice today."))
         self.assertEqual(requested_language("不要講台語，用廣東話"), "yue")
         self.assertEqual(requested_language("不要講台語"), "zh")
         self.assertIsNone(requested_language("今天的台語新聞"))
 
+    async def test_yes_answers_confirmed_taipei_weather(self):
+        self.session.mode = "direct"
+        self.session.language = "en"
+        self.session.last_assistant = "Did you mean to ask about the weather in Taipei?"
+        self.b.asked = []
+
+        async def weather(place, lang, when="current"):
+            self.b.asked.append(place)
+            return {"place": place, "temperature": 21, "precipitation": 0, "code": 1}
+
+        self.b.weather = weather
+        self.b.streamed = False
+        for answer in ("Yes.", "Yeah, yes.", "對的"):
+            self.b.asked.clear()
+            self.b.streamed = False
+            self.session.last_assistant = "Did you mean to ask about the weather in Taipei?"
+            await self.say(answer)
+            self.assertEqual(self.b.asked, ["Taipei"])
+            self.assertFalse(self.b.streamed)
+            spoken = self.wire.of("assistant")[-1]["text"]
+            self.assertNotIn("Did you mean", spoken)
+            self.assertIn("21", spoken)
+
     async def test_taiwanese_switches_and_returns(self):
         self.assertEqual(self.session.voice, "female")
-        await self.say("小安，你會說台語嗎？")
+        await self.say("小廣同學，你會說台語嗎？")
         self.assertEqual(self.session.language, "nan")
         self.assertEqual(self.session.voice, "male")
         self.assertTrue(any(event["language"] == "nan" for event in self.wire.of("begin")))
         self.assertTrue(any(event.get("value") == "male" for event in self.wire.of("voice")))
         self.assertTrue(any("男聲" in event.get("text", "") for event in self.wire.of("notice")))
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
-        await self.say("小安，用中文回答。")
+        await self.say("小廣同學，用中文回答。")
         self.assertEqual(self.session.language, "zh")
         self.assertEqual(self.session.voice, "male")  # stays on the forced male default
-        await self.say("小安，用英文回答。")
+        await self.say("小廣同學，用英文回答。")
         self.assertEqual(self.session.language, "en")
-        await self.say("小安，用廣東話回答。")
+        await self.say("小廣同學，用廣東話回答。")
         self.assertEqual(self.session.language, "yue")
         self.assertEqual(self.session.voice, "male")
-        await self.say("小安，請用閩南語。")
+        await self.say("小廣同學，請用閩南語。")
         self.assertEqual(self.session.language, "nan")
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
 
     async def test_taiwanese_rejects_female_while_locked(self):
-        await self.say("小安，用台語回答。")
+        await self.say("小廣同學，用台語回答。")
         self.assertEqual(self.session.voice, "male")
         await self.session.control({"type": "voice", "value": "female"})
         self.assertEqual(self.session.voice, "male")
@@ -408,13 +483,13 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             self.session.memory.close()
             self.session.memory = mem = Memory(Path(folder), "a"*64)
-            await self.say("小安，我叫小明。")
+            await self.say("小廣同學，我叫小明。")
             self.assertEqual(mem.get("name"), "小明")
             await self.session.control({"type": "played", "turn": self.session.epoch})
             mem.save("我喜歡吃火鍋。", "記住了。")
             for _ in range(5):
                 mem.save("旅行", "台南")
-            await self.say("小安，先休息一下。")
+            await self.say("小廣同學，先休息一下。")
             await self.session.close()
             other = Memory(Path(folder), "b"*64)
             self.assertFalse(other.get("name"))
@@ -422,11 +497,11 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             self.session = Conversation(self.wire, self.s, self.b, "female", vad=object(),
                                         memory=Memory(Path(folder), "a"*64))
             self.assertTrue(self.session.sleeping)
-            await self.say("小安，我是誰？")
+            await self.say("小廣同學，我是誰？")
             self.assertIn("小明", self.wire.of("assistant")[-1]["text"])
-            await self.say("小安，火鍋呢？")
+            await self.say("小廣同學，火鍋呢？")
             self.assertTrue(any("火鍋" in x["user"] for x in self.b.recall["turns"]))
-            await self.say("小安，清除所有記憶。")
+            await self.say("小廣同學，清除所有記憶。")
             await self.session.control({"type": "played", "turn": self.session.epoch})
             self.assertEqual(self.session.memory.recent(), [])
             self.assertFalse(self.session.memory.get("name"))
@@ -437,27 +512,27 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(introduction("我朋友叫小華"), "")
 
     async def test_names_are_not_repeated_on_the_next_question(self):
-        await self.say("小安，我朋友叫小華。")
+        await self.say("小廣同學，我朋友叫小華。")
         self.assertEqual(self.session.memory.friends(), ["小華"])
         self.assertIn("小華", self.wire.of("assistant")[-1]["text"])
         self.assertFalse(getattr(self.b, "streamed", False))
         await self.session.control({"type": "played", "turn": self.session.epoch})
         self.session.memory.save("我朋友叫小華。", "好的，你的朋友的名字是小華。")
-        await self.say("小安，今天天氣如何？")
+        await self.say("小廣同學，今天天氣如何？")
         self.assertTrue(self.b.streamed)
         self.assertFalse(any("朋友" in turn["user"] or "朋友" in turn["reply"] for turn in self.b.recall["turns"]))
         self.assertNotIn("朋友", self.wire.of("assistant")[-1]["text"])
         self.b.streamed = False
-        await self.say("小安，我叫小明，請記住。")
+        await self.say("小廣同學，我叫小明，請記住。")
         self.assertEqual(self.session.memory.get("name"), "小明")
         self.assertFalse(self.b.streamed)
 
     async def test_more_news_only_after_another_addressed_turn(self):
-        await self.say("小安，今天有什麼新聞？")
+        await self.say("小廣同學，今天有什麼新聞？")
         await self.session.research
         self.assertTrue(self.session.extra)
         self.assertNotIn("update", self.wire.of("assistant")[-1]["text"])
-        await self.say("小安，講笑話。")
+        await self.say("小廣同學，講笑話。")
         self.assertNotIn("update", self.wire.of("assistant")[-1]["text"])
         self.assertNotIn("新聞", self.wire.of("assistant")[-1]["text"])
         await self.say("繼續。")
@@ -468,19 +543,19 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         async def summarize(messages, lang, results, **opts):
             yield "補充報導已經整理好。" if "extra" in results[0]["url"] else "先說第一件事。"
         with patch.object(self.b, "stream", summarize):
-            await self.say("小安，幫我查台積電的新聞。")
+            await self.say("小廣同學，幫我查台積電的新聞。")
             await self.session.research
         self.assertEqual(self.session.digest[1], "補充報導已經整理好。")
         self.b.streamed = False
-        await self.say("小安，剛才的新聞還有後續嗎？")
+        await self.say("小廣同學，剛才的新聞還有後續嗎？")
         self.assertFalse(self.b.streamed)
         self.assertEqual(self.wire.of("assistant")[-1]["text"], "補充報導已經整理好。")
 
     async def test_trip_and_recap(self):
-        await self.say("小安，有什麼熱門旅遊景點？")
+        await self.say("小廣同學，有什麼熱門旅遊景點？")
         self.assertRegex(self.wire.of("assistant")[-1]["text"], "[台臺]南")
         await self.session.control({"type": "played", "turn": self.session.epoch})
-        await self.say("小安，我們剛才聊了什麼？")
+        await self.say("小廣同學，我們剛才聊了什麼？")
         self.assertIn("旅遊", self.wire.of("assistant")[-1]["text"])
 
     async def test_only_one_bridge_per_long_wait(self):
@@ -489,7 +564,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             yield "回答完了。"
         self.session.use_fillers = True
         with patch.object(self.b, "stream", slow), patch("conversation.FILLER_SECONDS", .01):
-            await self.say("小安，幫個忙。")
+            await self.say("小廣同學，幫個忙。")
         self.assertEqual([a["pcm"] for a in self.wire.of("audio")][:2],
                          [b"\x12\x34", b"\x30\x40"])
 
@@ -505,20 +580,28 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attention.decide(sim=None, **base)[0], "classify")
         self.assertEqual(attention.decide(sim=.9, **{**base, "named": True})[0], "other")
         for lang in ("zh", "en"):
-            self.assertEqual(len(FILLERS[lang]), 10)
+            self.assertEqual(len(FILLERS[lang]), 12)
             for tag in "phas":
                 self.assertGreaterEqual(sum(tag in t for _, t in FILLERS[lang]), 4)
+        zh_lines = [text for text, _ in FILLERS["zh"]]
+        self.assertTrue(any("我想一下" in text for text in zh_lines))
+        self.assertTrue(any("等我一下" in text for text in zh_lines))
+        self.assertTrue(any("知道了" in text for text in zh_lines))
+        self.assertTrue(any("OK" in text for text in zh_lines))
+        self.assertTrue(all(len(text) >= 8 for text in zh_lines))
+        self.assertTrue(any("yes, let me think" in text.lower() for text, _ in FILLERS["en"]))
+        for lang in ("zh", "en"):
             self.assertEqual(len(PROMPTS[lang]["offline"]), 10)
         self.assertEqual(news_topic("幫我查一下台積電的最新新聞"), "台積電")
         self.assertEqual(news_topic("今天有什麼新聞？"), "")
         self.assertEqual(news_topic("tell me the latest news about Nvidia"), "Nvidia")
 
     def test_wake_prefix_and_phrase_splitting(self):
-        self.assertEqual(addressed_text("Hey, Xiao An! What's up?"), (True, "What's up?"))
-        self.assertEqual(addressed_text("Hey Nova, let's talk."), (True, "let's talk."))
-        self.assertEqual(addressed_text("小恩，幫我查一下台北天氣。"), (True, "幫我查一下台北天氣。"))
-        self.assertEqual(addressed_text("小恩，你的包裹到了。"), (False, "小恩，你的包裹到了。"))
-        self.assertEqual(addressed_text("他說小安，你覺得呢"), (False, "他說小安，你覺得呢"))
+        self.assertEqual(addressed_text("Hey, Xiao Guang! What's up?"), (True, "What's up?"))
+        self.assertEqual(addressed_text("小廣同學，幫我查一下台北天氣。"), (True, "幫我查一下台北天氣。"))
+        self.assertEqual(addressed_text("小光同學，幫我查一下台北天氣。"), (True, "幫我查一下台北天氣。"))
+        self.assertEqual(addressed_text("小安，幫我查一下台北天氣。"), (False, "小安，幫我查一下台北天氣。"))
+        self.assertEqual(addressed_text("他說小廣同學，你覺得呢"), (False, "他說小廣同學，你覺得呢"))
         self.assertEqual(split_phrase("你好啊。剩餘"), ("", "你好啊。剩餘"))
         self.assertEqual(split_phrase("今天很開心。接下來"), ("今天很開心。", "接下來"))
         self.assertTrue(wants_stop("請停止"))
@@ -558,10 +641,27 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_switch_then_weekday_answers_remainder(self):
         with patch("conversation.calendar_reply", return_value="今天是星期一。"):
-            await self.say("小安，那你再講回中文，然後請問今天是星期幾？")
+            await self.say("小廣同學，那你再講回中文，然後請問今天是星期幾？")
         texts = [event["text"] for event in self.wire.of("assistant")]
         self.assertTrue(any(t.startswith("switch") for t in texts))
         self.assertIn("今天是星期一。", texts)
+
+    async def test_language_switch_does_not_repeat_previous_answer(self):
+        self.session.mode = "direct"
+        self.session.latest_question = "台北現在天氣如何？"
+        self.session.last_assistant = "台北現在21度。"
+        self.b.streamed = False
+        await self.say("請切換到英文")
+        self.assertEqual(self.session.language, "en")
+        self.assertFalse(self.b.streamed)
+        self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
+        await self.say("用英文再說一次剛才的問題")
+        self.assertFalse(self.b.streamed)
+        self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
+        await self.say("用英文回答，二加二是多少")
+        self.assertTrue(self.b.streamed)
+        self.assertEqual(self.b.previous, "")
+        self.assertEqual(self.b.recall.get("turns"), [])
 
     async def test_date_ask_not_weather_followup(self):
         self.b.weather_calls = []
@@ -571,15 +671,15 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             return {"place": place, "temperature": 18, "precipitation": 0.2, "code": 51}
 
         self.b.weather = weather
-        await self.say("小安，幫我查一下台北的天氣。")
+        await self.say("小廣同學，幫我查一下台北的天氣。")
         self.assertEqual(self.b.weather_calls, ["台北"])
         before = len(self.b.weather_calls)
-        await self.say("小安，那你知道今天是幾月幾號嗎？")
+        await self.say("小廣同學，那你知道今天是幾月幾號嗎？")
         self.assertEqual(len(self.b.weather_calls), before)
         self.assertRegex(self.wire.of("assistant")[-1]["text"], r"\d+月\d+號")
 
     async def test_news_and_jokes_keep_going_until_stop(self):
-        await self.say("小安，講個笑話。")
+        await self.say("小廣同學，講個笑話。")
         self.assertTrue(self.session.hold_floor)
         self.session.output_pending = True
         job = asyncio.create_task(asyncio.sleep(30))
@@ -626,7 +726,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                 return b"\x01\x02" * 20
 
         self.session.music = Stub()
-        await self.say("小安，播音樂")
+        await self.say("小廣同學，播音樂")
         await self.session.fetch
         texts = [item["text"] for item in self.wire.of("assistant")]
         self.assertTrue(any(item.startswith("music_fetch") for item in texts))
@@ -640,7 +740,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(item.get("label", "").startswith("正在播放") for item in self.wire.of("download")))
         self.assertTrue(any(b"\x01\x02" in item["pcm"] for item in self.wire.of("audio")))
         self.b.streamed = False
-        await self.say("小安，播新聞")
+        await self.say("小廣同學，播新聞")
         await self.session.fetch
         self.assertTrue(any(item["text"].startswith("news_fetch") for item in self.wire.of("assistant")))
         self.assertFalse(self.session.hold_floor)
@@ -653,7 +753,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.b.streamed = False
         seen = set()
         for _ in range(8):
-            await self.say("小安，再講一個笑話")
+            await self.say("小廣同學，再講一個笑話")
             seen.add(self.wire.of("assistant")[-1]["text"])
         self.assertFalse(self.b.streamed)
         self.assertGreaterEqual(len(seen), 2)
@@ -661,7 +761,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("喵" in text for text in seen))
         self.session.pending_offer = {"kind": "music", "track": {"title": "Numb", "file": "x.wav"}, "lang": "zh"}
         self.b.streamed = False
-        await self.say("小安，今天天氣如何？")
+        await self.say("小廣同學，今天天氣如何？")
         texts = [item["text"] for item in self.wire.of("assistant")]
         self.assertTrue(any(item.startswith("music_ready") for item in texts))
         self.assertTrue(self.b.streamed)
@@ -692,7 +792,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
                 self.items.pop()
 
         self.b.blocked = asyncio.Event()
-        self.s.text = "小安，你是誰"
+        self.s.text = "小廣同學，你是誰"
         self.session.vad = Bucket()
         self.session.latest_question = "上一題"
         self.session.task = asyncio.create_task(self.session.turn(np.zeros(512, dtype=np.float32)))
@@ -718,9 +818,9 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_typed_question_is_answered(self):
         self.b.streamed = False
-        await self.session.control({"type": "text", "text": "  小安，今天天氣如何？  "})
+        await self.session.control({"type": "text", "text": "  小廣同學，今天天氣如何？  "})
         await self.session.task
-        self.assertEqual(self.wire.of("user")[-1]["text"], "小安，今天天氣如何？")
+        self.assertEqual(self.wire.of("user")[-1]["text"], "小廣同學，今天天氣如何？")
         self.assertTrue(self.b.streamed)
 
     async def test_city_weather_reports_temperature_and_rain(self):
@@ -730,7 +830,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
         self.b.weather = weather
         self.b.streamed = False
-        await self.say("小安，台北現在天氣如何？")
+        await self.say("小廣同學，台北現在天氣如何？")
         self.assertEqual(self.b.asked[0], "台北")
         spoken = self.wire.of("assistant")[-1]["text"]
         self.assertIn("18", spoken)

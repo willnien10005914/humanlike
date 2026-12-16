@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standard dialogue checks for the offline knowledge RAG path.
 
-Seed a temporary store (or reuse --db), force the brain offline, then ask 小安
+Seed a temporary store (or reuse --db), force the brain offline, then ask 小廣同學
 weather / news / travel / joke / tech questions and assert the replies mention
 the knowledge version and the cached facts.
 
@@ -113,7 +113,7 @@ class Brain:
 CASES = (
     {
         "name": "weather",
-        "ask": "小安，台北現在天氣如何？",
+        "ask": "小廣同學，台北現在天氣如何？",
         "expect": ("沒有網路", "知識是到", "22"),
         "seed": ("weather", [{
             "title": "台北天氣",
@@ -125,7 +125,7 @@ CASES = (
     },
     {
         "name": "news",
-        "ask": "小安，今天有什麼新聞？",
+        "ask": "小廣同學，今天有什麼新聞？",
         "expect": ("沒有網路", "知識是到", "國際"),
         "seed": ("news", [{
             "title": "國際快訊",
@@ -136,7 +136,7 @@ CASES = (
     },
     {
         "name": "tech",
-        "ask": "小安，幫我查台積電的科技新知",
+        "ask": "小廣同學，幫我查台積電的科技新知",
         "expect": ("沒有網路", "知識是到", "製程"),
         "seed": ("tech", [{
             "title": "台積電",
@@ -148,7 +148,7 @@ CASES = (
     {
         "name": "travel",
         # Avoid the words 旅遊/旅行 so kind becomes search and hits the offline RAG path.
-        "ask": "小安，上網查京都一日行程",
+        "ask": "小廣同學，上網查京都一日行程",
         "expect": ("沒有網路", "知識是到", "京都"),
         "seed": ("travel", [{
             "title": "京都旅遊",
@@ -159,7 +159,7 @@ CASES = (
     },
     {
         "name": "joke",
-        "ask": "小安，講個笑話",
+        "ask": "小廣同學，講個笑話",
         "expect": ("電梯",),
         "seed": ("joke", [{
             "title": "笑話",
@@ -169,7 +169,7 @@ CASES = (
     },
     {
         "name": "weather_us",
-        "ask": "小安，紐約現在天氣如何？",
+        "ask": "小廣同學，紐約現在天氣如何？",
         "expect": ("沒有網路", "知識是到", "紐約", "度"),
         "seed": ("weather", [{
             "title": "紐約天氣",
@@ -181,7 +181,7 @@ CASES = (
     },
     {
         "name": "music",
-        "ask": "小安，有什麼流行歌？",
+        "ask": "小廣同學，有什麼流行歌？",
         "expect": ("知識是到", "流行歌", "告白氣球"),
         "seed": ("music", [{
             "title": "告白氣球",
@@ -253,11 +253,11 @@ async def main(db=None, live_agent=False):
             session = Conversation(wire, speech, brain, "female", vad=object(), knowledge=knowledge)
             try:
                 for ask in (
-                    "小安，台北現在天氣如何？",
-                    "小安，紐約現在天氣如何？",
-                    "小安，今天有什麼新聞？",
-                    "小安，有什麼流行歌？",
-                    "小安，講個笑話",
+                    "小廣同學，台北現在天氣如何？",
+                    "小廣同學，紐約現在天氣如何？",
+                    "小廣同學，今天有什麼新聞？",
+                    "小廣同學，有什麼流行歌？",
+                    "小廣同學，講個笑話",
                 ):
                     speech.text = ask
                     session.epoch += 1
