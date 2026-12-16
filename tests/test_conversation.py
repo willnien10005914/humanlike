@@ -495,7 +495,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("switch"))
         await self.say("小廣同學，用中文回答。")
         self.assertEqual(self.session.language, "zh")
-        self.assertEqual(self.session.voice, "male")  # stays on the forced male default
+        self.assertEqual(self.session.voice, "female")  # preferred voice restored after single-speaker nan
         await self.say("小廣同學，用英文回答。")
         self.assertEqual(self.session.language, "en")
         await self.say("小廣同學，用廣東話回答。")
@@ -552,8 +552,33 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.say("小廣同學，用台語回答。")
         self.assertEqual(self.session.voice, "male")
         await self.session.control({"type": "voice", "value": "female"})
-        self.assertEqual(self.session.voice, "male")
+        self.assertEqual(self.session.voice, "male")  # nan TTS is single-speaker
+        self.assertEqual(self.session.preferred_voice, "female")
         self.assertTrue(any("男聲" in event.get("text", "") for event in self.wire.of("notice")))
+        await self.say("小廣同學，用中文回答。")
+        self.assertEqual(self.session.voice, "female")  # preference restored, not lost
+
+    async def test_taiwanese_switch_variants_and_repeat_not_swallowed(self):
+        for phrase in ("切換成台語", "我要聽台語", "台語模式", "切台魚", "小廣同學，台語"):
+            self.assertEqual(requested_language(phrase), "nan", phrase)
+            self.assertTrue(switch_only(phrase), phrase)
+        await self.say("小廣同學，切台語")
+        self.assertEqual(self.session.language, "nan")
+        users = len(self.wire.of("user"))
+        await self.say("小廣同學，切台語")  # repeat within dedupe window still acks
+        self.assertEqual(self.session.language, "nan")
+        self.assertEqual(len(self.wire.of("user")), users + 1)
+
+    async def test_male_female_voice_switch_changes_tts(self):
+        await self.session.control({"type": "settings", "voice": "male"})
+        self.assertEqual((self.session.voice, self.session.preferred_voice), ("male", "male"))
+        await self.say("小廣同學，你是誰？")
+        self.assertIn(b"\x10\x20", [a["pcm"] for a in self.wire.of("audio")])
+        await self.session.control({"type": "voice", "value": "female"})
+        self.assertEqual((self.session.voice, self.session.preferred_voice), ("female", "female"))
+        self.assertEqual(self.wire.of("voice")[-1]["value"], "female")
+        await self.say("小廣同學，你叫什麼名字？")
+        self.assertIn(b"\x30\x40", [a["pcm"] for a in self.wire.of("audio")])
 
     async def test_profile_retrieval_and_clear(self):
         with tempfile.TemporaryDirectory() as folder:

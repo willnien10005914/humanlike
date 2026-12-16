@@ -106,15 +106,15 @@ SLEEP = re.compile(
     r"(?:吧|喔|啦|啊|囉|好嗎)?(?:我們?(?:在|要|先)?跟別人(?:聊天|說話))?|"
     r"(?:please)?(?:gotosleep|stoplistening|takeabreak|holdon|stayquiet|dontreply))$", re.I)
 YUE = re.compile(r"(?:廣東話|粵語|廣州話)|\b(?:in|speak|use|switch(?:\s+to)?|change(?:\s+to)?|reply in|answer in) Cantonese\b", re.I)
-NAN = re.compile(r"(?:台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話)|\b(?:taiwanese|hokkien|minnan|min nan)\b", re.I)
+NAN = re.compile(r"(?:台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話)|\b(?:taiwanese|hokkien|minnan|min nan)\b", re.I)
 REFUSE_YUE = re.compile(r"(?:不要|別再|別|唔好|唔使|停止).{0,8}(?:廣東話|粵語|廣州話)")
-REFUSE_NAN = re.compile(r"(?:不要|別再|別|唔好|唔使|停止).{0,8}(?:台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話)")
+REFUSE_NAN = re.compile(r"(?:不要|別再|別|唔好|唔使|停止).{0,8}(?:台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話)")
 REFUSE_LANG = re.compile(
     r"(?:不要|別再|別|唔好|唔使|停止).{0,4}?"
-    r"(?:廣東話|粵語|廣州話|台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|英文|英語|國語|普通話|中文|華語)"
+    r"(?:廣東話|粵語|廣州話|台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話|英文|英語|國語|普通話|中文|華語)"
 )
 ZH = re.compile(r"中文|國語|普通話|華語|\b(?:in|speak|use|switch(?:\s+to)?|change(?:\s+to)?|reply in|answer in) (?:traditional\s+)?(?:Mandarin|Chinese)\b", re.I)
-SWITCH_VERB = re.compile(r"用|講|說|轉|換|改|切|答|回|speak|switch|change|use|reply|answer|respond", re.I)
+SWITCH_VERB = re.compile(r"用|講|說|轉|換|改|切|答|回|聽|模式|speak|switch|change|use|reply|answer|respond", re.I)
 TRAVEL = re.compile(r"旅遊|旅行|旅[行遊]景點|去哪[裡裏]玩|去邊度玩|\b(?:travel\w*|trip|vacation|holiday|destinations?)\b", re.I)
 MORE = re.compile(r"^(?:好(?:的|呀|啊)?|可以|要|想聽|想|講吧|請?繼續(?:說|講)?|再說一點|說來聽聽|"
                   r"有咩補充|講多啲|yes|sure|goon|tellmemore|more|continue|ok(?:ay)?)$", re.I)
@@ -196,7 +196,7 @@ def requested_language(text):
     """Choose an explicit language request. Mandarin wins when it and another language are both asked for."""
     # A bare language name after the wake word is also a switch:「小廣同學，台語」.
     _, bare = addressed_text(text or "")
-    if re.fullmatch(r"(?:請)?(?:台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話)[。！!？?\s]*", bare):
+    if re.fullmatch(r"(?:請)?(?:台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話)(?:模式)?[。！!？?\s]*", bare):
         return "nan"
     if re.fullmatch(r"(?:請)?(?:廣東話|粵語|廣州話)[。！!？?\s]*", bare):
         return "yue"
@@ -413,7 +413,7 @@ def strip_language_request(text):
         r"(?:再)?"
         r"(?:講回|改回|換回|切回|改成|換成|切成|改做|換做|切做|轉做|改用|換用|講返|說回|用|講|說|轉|換|改|切)"
         r"(?:回|成|成用|做|返)?"
-        r"(?:廣東話|粵語|廣州話|普通話|國語|中文|華文|華語|英文|英語|台語|臺語|台灣話|臺灣話|閩南語|閩南話|"
+        r"(?:廣東話|粵語|廣州話|普通話|國語|中文|華文|華語|英文|英語|台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|"
         r"(?:in|speak|use|switch to)\s+(?:Mandarin|Chinese|English|Cantonese|Taiwanese|Hokkien))",
         " ",
         cleaned,
@@ -498,12 +498,12 @@ def switch_only(text):
     _, text = addressed_text(text or "")
     rest = strip_language_request(text)
     rest = re.sub(
-        r"請|麻煩|幫我|你|妳|以後|接下來|現在|可以|能不能|可不可以|不要|別再|別|唔好|唔該|唔使|停止|再|"
+        r"請|麻煩|幫我|我|你|妳|以後|接下來|現在|可以|能不能|可不可以|不要|別再|別|唔好|唔該|唔使|停止|再|"
         r"回答|回覆|切換到|切換|改成|廣東話|廣州話|普通話|國語|中文|英文|英語|粵語|會|"
-        r"台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|"
-        r"用|講|說|轉|換|改|切|返|回|來|"
+        r"台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話|"
+        r"用|講|說|轉|換|改|切|返|回|來|聽|模式|要|"
         r"廣東話|粵語|廣州話|中文|國語|普通話|華語|英文|英語|"
-        r"台語|臺語|台灣話|臺灣話|閩南語|閩南話|河洛話|"
+        r"台語|臺語|台魚|臺魚|台文|台灣話|臺灣話|台灣語|臺灣語|閩南語|閩南話|閩南|河洛話|"
         r"mandarin|english|cantonese|taiwanese|hokkien|minnan|min nan|traditional|speak|switch|change|use|reply|answer|respond|please|in|做|吧|啊|呀|嗎|呢|了|喔|啦|好嗎|一下|"
         r"那|然後|接著|並且|而且|跟我|問一下|告訴我|請問|到|至|為|個|給|聽|\bto\b",
         "", rest, flags=re.I)
@@ -588,7 +588,8 @@ def looks_like_mandarin(text, lang):
 class Conversation:
     def __init__(self, socket, speech, brain, voice, *, vad=None, prefs=None, memory=None, knowledge=None):
         self.socket, self.speech, self.brain = socket, speech, brain
-        self.voice, self.language = voice, "zh"
+        self.preferred_voice = voice if voice in ("male", "female") else "female"
+        self.voice, self.language = self.preferred_voice, "zh"
         self.style, self.speed, self.mode = "polite", 1.0, "wake"
         self.vad = vad if vad is not None else new_vad()
         self.state = ""
@@ -657,7 +658,8 @@ class Conversation:
 
     def configure(self, data):
         if data.get("voice") in ("male", "female"):
-            self.voice = data["voice"]
+            self.preferred_voice = data["voice"]
+            self.voice = "male" if self.language in SINGLE_SPEAKER_LANGS else self.preferred_voice
         if isinstance(data.get("style"), str) and data["style"] in STYLES:
             self.style = data["style"]
         speed = data.get("speed")
@@ -667,7 +669,7 @@ class Conversation:
             self.mode = data["mode"]
         if isinstance(data.get("fillers"), bool):
             self.use_fillers = data["fillers"]
-        # Single-speaker TTS cannot honour female; keep the preference on male.
+        # Single-speaker TTS cannot honour female yet; keep the preference for zh/en.
         if self.language in SINGLE_SPEAKER_LANGS:
             self.voice = "male"
 
@@ -676,11 +678,11 @@ class Conversation:
         previous = self.language
         self.language = lang
         locked = lang in SINGLE_SPEAKER_LANGS
-        changed_voice = False
-        if locked and self.voice != "male":
-            self.voice = "male"
-            changed_voice = True
-            await self.emit("voice", value="male")
+        effective = "male" if locked else self.preferred_voice
+        changed_voice = self.voice != effective
+        self.voice = effective
+        if changed_voice:
+            await self.emit("voice", value=effective)
         if remind and locked and (previous != lang or changed_voice):
             await self.emit("notice", text=VOICE_LOCK_NOTICE[lang], kind="info")
         return changed_voice
@@ -691,6 +693,10 @@ class Conversation:
     def _duplicate_turn(self, text):
         """Same sentence re-delivered within seconds (VAD/recognition restart) is one turn."""
         key = COMPACT.sub("", text or "").lower()
+        if requested_language(text or ""):
+            # Repeating a switch command must re-apply/ack it, never be swallowed.
+            self._last_answered_key, self._last_answered_at = key, time.monotonic()
+            return False
         if len(key) < 4 or re.search(r"再|又|again|another|more", text or "", re.I):
             # 「再講一個笑話」is an intentional repeat, not a re-delivery.
             self._last_answered_key, self._last_answered_at = key, time.monotonic()
@@ -793,12 +799,14 @@ class Conversation:
     async def control(self, data):
         typ = data.get("type")
         if typ == "voice" and data.get("value") in ("male", "female"):
+            self.preferred_voice = data["value"]
             if self.language in SINGLE_SPEAKER_LANGS and data["value"] != "male":
                 self.voice = "male"
                 await self.emit("voice", value="male")
                 await self.emit("notice", text=VOICE_LOCK_NOTICE[self.language], kind="info")
             else:
                 self.voice = data["value"]
+                await self.emit("voice", value=self.voice)
         elif typ == "settings":
             self.configure(data)
             await self.emit("applied", style=self.style, speed=self.speed, mode=self.mode,
