@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import contextlib
 import logging
@@ -24,11 +25,29 @@ from music import CommandAgent
 
 LOG = logging.getLogger(__name__)
 WINDOW_SECONDS = 25
+# How early the mic opens before the prompt tone finishes, so the first word is not clipped.
+PTT_LEAD = 0.4
+PTT_MAX_SECONDS = 20
 FILLER_SECONDS = float(os.environ.get("FILLER_SECONDS", ".5"))
 # After「插話讓步」短句，忽略麥克風一小段，避免把喇叭回授再當成下一句問題。
 YIELD_COOLDOWN = float(os.environ.get("YIELD_COOLDOWN", "2.5"))
 YIELD_ECHO_GUARD = float(os.environ.get("YIELD_ECHO_GUARD", "0.7"))
 ANSWER_HOLD = 1.5
+def prompt_tone(rate):
+    """Two-second low, soft tone. Generated here so the cue is not a downloaded sting."""
+    cached = getattr(prompt_tone, "_pcm", None)
+    if cached and cached[0] == rate:
+        return cached[1]
+    seconds = 2.0
+    step = np.arange(int(rate * seconds), dtype=np.float64) / rate
+    # A3 plus F4. Phone speakers barely play a lower tone, so this stays low but carries.
+    wave = 0.62 * np.sin(2 * np.pi * 220.0 * step) + 0.28 * np.sin(2 * np.pi * 349.23 * step)
+    envelope = np.minimum(1.0, step / 0.05) * np.minimum(1.0, np.maximum(0.0, (seconds - step) / 0.4))
+    pcm = (np.clip(wave * envelope, -1, 1) * 32767).astype("<i2").tobytes()
+    prompt_tone._pcm = (rate, pcm)
+    return pcm
+
+
 SHORT = re.compile(r"^(?:然後呢|那呢|接著呢|所以呢|然後|呢)$")
 JOKE = re.compile(r"笑話|\bjokes?\b", re.I)
 JOKE_ASK = re.compile(
@@ -231,9 +250,19 @@ def wants_stop(text):
 
 
 def wants_media_stop(text):
-    """During a song or news clip, only a clear stop phrase cuts playback."""
+    """During a song or news clip, only these stop phrases cut playback."""
     compact = COMPACT.sub("", text or "").lower()
-    return compact in {"請停止", "停止", "停下", "暫停", "pleasestop", "stop"}
+    phrases = (
+        "請停止", "停止", "停下", "暫停", "請關掉", "請關掉音樂",
+        "stop", "pleasestop",
+        "pleaseturnoffthemusic", "pleaseturnoffmusic", "turnoffthemusic", "turnoffmusic",
+    )
+    if compact in phrases:
+        return True
+    # A short lead-in is fine: 「嗯請停止」. 「不要講了」 must not cut the clip.
+    if not compact or len(compact) > 24 or "不要" in compact or compact.startswith("別"):
+        return False
+    return any(compact.endswith(phrase) for phrase in phrases)
 
 
 def strip_latex(text):
@@ -697,6 +726,8 @@ class Conversation:
         self.preferred_voice = voice if voice in ("male", "female") else "female"
         self.voice, self.language = self.preferred_voice, "zh"
         self.style, self.speed, self.mode = "polite", 1.0, "wake"
+        self.output_rate = 24000
+        self.announced_rate = 24000
         self.vad = vad if vad is not None else new_vad()
         self.state = ""
         self.muted = (prefs or {}).get("muted") is True
@@ -708,6 +739,8 @@ class Conversation:
         self.fetch = None
         self.pending_offer = None
         self.armed = None
+        self.seeking_music = False
+        self.christmas_played = False
         self.joke_at = None
         self.offering = False
         self.redownloaded = False
@@ -727,9 +760,14 @@ class Conversation:
         self.answered_held = False
         self.hold_floor = False
         self.floor_hold = False
+        self.ptt = None
+        self.ptt_pcm = bytearray()
+        self.ptt_return = False
+        self.ptt_wait = None
         self.listen_stop = False
         self.dropping = False
         self.stop_check = None
+        self._stop_audio = None
         self.yielded = False
         self.last_yield_at = 0.
         self.echo_until = 0.
@@ -760,6 +798,7 @@ class Conversation:
         self.first_answer = False
         self.metrics = {}
         self.configure(prefs or {})
+        self.announced_rate = self.output_rate
         if (prefs or {}).get("language") in ("en", "yue", "nan"):
             self.language = prefs["language"]
         if self.language in SINGLE_SPEAKER_LANGS:
@@ -778,6 +817,9 @@ class Conversation:
             self.mode = data["mode"]
         if isinstance(data.get("fillers"), bool):
             self.use_fillers = data["fillers"]
+        rate = data.get("rate")
+        if rate in (16000, 24000, "16000", "24000"):
+            self.output_rate = int(rate)
         # Single-speaker TTS cannot honour female yet; keep the preference for zh/en.
         if self.language in SINGLE_SPEAKER_LANGS:
             self.voice = "male"
@@ -923,6 +965,8 @@ class Conversation:
         self.armed = None
         self.pending_offer = None
         self.offering = False
+        self.seeking_music = False
+        self.christmas_played = False
         self.extra = []
         self.digest = None
         self.news_query = ""
@@ -947,6 +991,7 @@ class Conversation:
         if recycle:
             recycle()
         await self.show_floor(False)
+        self._cancel_ptt_wait()
         self.output_generation += 1
         await self.emit("clear", turn=self.epoch)
         await self.emit("download", phase="hide", percent=0, label="", kind="")
@@ -1006,6 +1051,89 @@ class Conversation:
         if was_playing:
             await self.emit("download", phase="hide", percent=0, label="", kind="")
 
+    def _cancel_ptt_wait(self):
+        wait = self.ptt_wait
+        self.ptt_wait = None
+        if wait and not wait.done():
+            wait.cancel()
+
+    async def _open_ptt_record(self, lead):
+        try:
+            if lead > 0:
+                await asyncio.sleep(lead)
+        except asyncio.CancelledError:
+            return
+        if self.ptt != "cue":
+            return
+        self.ptt = "record"
+        await self.emit("ptt", phase="record")
+
+    def _take_ptt_audio(self, payload):
+        if self.ptt != "record" or not isinstance(payload, str):
+            return
+        try:
+            raw = base64.b64decode(payload, validate=False)
+        except Exception:
+            return
+        if len(raw) % 2:
+            raw = raw[:-1]
+        room = INPUT_RATE * PTT_MAX_SECONDS * 2 - len(self.ptt_pcm)
+        if room <= 0 or not raw:
+            return
+        self.ptt_pcm.extend(raw[:room])
+
+    async def begin_ptt(self):
+        """Stop speech, news, and music, then play the held-talk cue and a low tone."""
+        self.ptt = "cue"
+        self.ptt_pcm = bytearray()
+        self.ptt_return = False
+        await self.quiet_stop()
+        self.dropping = False
+        # The cue is not the answer. Skip the latency sample that would otherwise
+        # measure from a call that has not heard a question yet.
+        self.first_audio = True
+        await self.emit("ptt", phase="hold")
+        await self.say(self.voice, self.language, "ptt_stop", answer=False)
+        await self.emit("ptt", phase="tone")
+        await self.play(prompt_tone(self.speech.rate))
+        self._cancel_ptt_wait()
+        lead = self.audio_until - time.monotonic() - PTT_LEAD
+        self.ptt_wait = asyncio.create_task(self._open_ptt_record(lead))
+
+    async def finish_ptt(self):
+        """Ack the held audio, then answer it as an addressed turn."""
+        if self.ptt is None:
+            return
+        self._cancel_ptt_wait()
+        raw = bytes(self.ptt_pcm)
+        self.ptt = None
+        self.ptt_pcm = bytearray()
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768 if raw else np.zeros(0, np.float32)
+        if samples.size < int(INPUT_RATE * 0.25):
+            self.output_pending = self.output_finished = False
+            await self.emit("notice", text="這次沒有收到聲音，已回到一般聆聽。", kind="info")
+            await self.emit("ptt", phase="idle")
+            await self.idle()
+            return
+        await self.say(self.voice, self.language, "ptt_ack", answer=False)
+        loop = asyncio.get_running_loop()
+        recognition = await loop.run_in_executor(self.speech.asr_pool, self.speech.recognize, samples)
+        text = correct_homophones((recognition.text or "")[:400]).strip()
+        if not text:
+            self.output_pending = self.output_finished = False
+            await self.emit("notice", text="這次沒有聽清楚，已回到一般聆聽。", kind="info")
+            await self.emit("ptt", phase="idle")
+            await self.idle()
+            return
+        self.woken_once = True
+        self.sleeping = False
+        self.ptt_return = True
+        self.active_until = time.monotonic() + WINDOW_SECONDS
+        await self.answer_text(text)
+        if not self.output_pending:
+            self.ptt_return = False
+            await self.emit("ptt", phase="idle")
+
     async def control(self, data):
         typ = data.get("type")
         if typ == "voice" and data.get("value") in ("male", "female"):
@@ -1020,7 +1148,7 @@ class Conversation:
         elif typ == "settings":
             self.configure(data)
             await self.emit("applied", style=self.style, speed=self.speed, mode=self.mode,
-                            voice=self.voice, fillers=self.use_fillers)
+                            voice=self.voice, fillers=self.use_fillers, rate=self.output_rate)
             if self.language in SINGLE_SPEAKER_LANGS:
                 await self.emit("voice", value="male")
             if self.state in ("ready", "standby"):
@@ -1047,8 +1175,19 @@ class Conversation:
         elif typ == "halt":
             await self.release()
             self.dropping = False
+            self._cancel_ptt_wait()
+            self.ptt = None
+            self.ptt_pcm = bytearray()
             self.active_until = time.monotonic() + WINDOW_SECONDS
             await self.idle()
+        elif typ == "ptt":
+            phase = data.get("phase")
+            if phase == "down":
+                await self.begin_ptt()
+            elif phase == "chunk":
+                self._take_ptt_audio(data.get("audio"))
+            elif phase == "up":
+                await self.finish_ptt()
         elif typ == "end":
             await self.release()
             self.memory.wipe()
@@ -1086,9 +1225,12 @@ class Conversation:
             self.active_until = time.monotonic() + WINDOW_SECONDS
             await self.idle()
             await self.maybe_offer()
+            if self.ptt_return:
+                self.ptt_return = False
+                await self.emit("ptt", phase="idle")
 
     async def frame(self, pcm):
-        if self.dropping:
+        if self.dropping or self.ptt:
             return
         # A song or news clip must not be transcribed. That path shows「思考中」and stalls playback.
         if self.hold_floor and not self.listen_stop:
@@ -1115,8 +1257,10 @@ class Conversation:
             if time.monotonic() < self.echo_until and not (self.hold_floor and self.listen_stop):
                 continue
             if self.hold_floor:
-                if self.listen_stop and not (self.stop_check and not self.stop_check.done()):
-                    self.stop_check = asyncio.create_task(self.consider_stop(samples))
+                if self.listen_stop:
+                    self._stop_audio = samples
+                    if not (self.stop_check and not self.stop_check.done()):
+                        self.stop_check = asyncio.create_task(self._watch_stop())
                 continue
             await self.begin_utterance(samples)
         if not detected and self.state == "ready" and not self.active() and self.mode != "direct":
@@ -1172,12 +1316,23 @@ class Conversation:
             self.dropping = False
             raise
 
-    async def play(self, raw, *, answer=False, pace=False):
+    async def play(self, raw, *, answer=False, pace=False, src_rate=None):
         if not raw or self.suppress_output:
             return
+        src = int(src_rate or self.speech.rate)
+        rate = int(self.output_rate)
+        if src != rate:
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float64)
+            if samples.size:
+                positions = np.arange(round(samples.size * rate / src))
+                samples = np.interp(positions * src / rate, np.arange(samples.size), samples)
+                raw = np.clip(samples, -32768, 32767).astype("<i2").tobytes()
+        if self.announced_rate != rate:
+            self.announced_rate = rate
+            await self.emit("rate", value=rate)
         generation = self.output_generation
         if not pace:
-            self.audio_until = max(time.monotonic(), self.audio_until) + len(raw) / (2 * self.speech.rate)
+            self.audio_until = max(time.monotonic(), self.audio_until) + len(raw) / (2 * rate)
         if not self.first_audio:
             self.first_audio = True
             LOG.info("endpoint→first audio %.0f ms", (time.monotonic() - self.last_endpoint) * 1000)
@@ -1196,7 +1351,7 @@ class Conversation:
         await self.status("speaking")
         prefix = struct.pack("<I", self.epoch)
         epoch = self.epoch
-        step = self.speech.rate * 2 if pace else 8192
+        step = rate * 2 if pace else 8192
         offset = 0
         while offset < len(raw):
             if self.epoch != epoch or self.output_generation != generation or self.suppress_output:
@@ -1208,7 +1363,7 @@ class Conversation:
             chunk = raw[offset:offset + step]
             offset += len(chunk)
             if pace:
-                self.audio_until = max(time.monotonic(), self.audio_until) + len(chunk) / (2 * self.speech.rate)
+                self.audio_until = max(time.monotonic(), self.audio_until) + len(chunk) / (2 * rate)
             await self.socket.send_bytes(prefix + chunk)
 
     def pick(self, voice, lang, kind):
@@ -1220,11 +1375,11 @@ class Conversation:
         self.recent[kind] = index
         return clips[index]
 
-    async def say(self, voice, lang, kind):
+    async def say(self, voice, lang, kind, *, answer=True):
         """Speak a canned reply and show its text as the answer."""
         clip = self.pick(voice, lang, kind)
         await self.emit("assistant", turn=self.epoch, text=convert(clip.text, "zh-tw"))
-        await self.play(clip.pcm, answer=True)
+        await self.play(clip.pcm, answer=answer)
 
     async def deeper(self, text, lang, initial):
         """Use the idle LLM while the first reply plays. Never speak from this job."""
@@ -1289,10 +1444,23 @@ class Conversation:
                 with contextlib.suppress(asyncio.CancelledError):
                     await future
 
+    async def _watch_stop(self):
+        """Keep the newest utterance. A slow lyric transcript must not drop 「請停止」."""
+        while self.hold_floor and self.listen_stop:
+            samples = self._stop_audio
+            self._stop_audio = None
+            if samples is None:
+                return
+            await self.consider_stop(samples)
+
     async def consider_stop(self, samples):
         """During news or a joke, only an explicit stop cuts the audio."""
         if not self.hold_floor:
             return
+        # The clip keeps playing. Use the latest part, where the stop phrase was said.
+        tail = int(INPUT_RATE * 2.5)
+        if getattr(samples, "size", 0) > tail:
+            samples = samples[-tail:]
         loop = asyncio.get_running_loop()
         try:
             recognition = await loop.run_in_executor(self.speech.asr_pool, self.speech.recognize, samples)
@@ -1326,6 +1494,12 @@ class Conversation:
             return []
         return picker(text, limit=3) or []
 
+    def _news_picks(self):
+        picker = getattr(self.knowledge, "news_picks", None)
+        if not picker:
+            return []
+        return picker(limit=3) or []
+
     async def _background(self, plan, speak, kind):
         track = None
         searching, fetching = {
@@ -1344,10 +1518,19 @@ class Conversation:
             try:
                 if kind == "news":
                     track = await asyncio.to_thread(self.music.find_breaking, on_progress)
+                    fallback = False
+                    if not track:
+                        picks = self._news_picks()
+                        if picks and hasattr(self.music, "find_known"):
+                            track = await asyncio.to_thread(self.music.find_known, picks, on_progress)
+                            fallback = bool(track)
                 elif plan.get("skill") == "title" and plan.get("query") != "kpop official audio":
                     # The named song or genre (Christmas, a title) is searched as asked.
                     # Only an actual miss may use a catalog row that matches this request.
                     track = await asyncio.to_thread(self.music.find_title, plan["query"], on_progress)
+                    if plan.get("switch") and track and "all i want" in str(track.get("title") or "").casefold():
+                        track = await asyncio.to_thread(
+                            self.music.find_title, "Wham Last Christmas official audio", on_progress)
                     fallback = False
                     if not track:
                         picks = self._music_picks(plan.get("query") or "")
@@ -1375,6 +1558,7 @@ class Conversation:
                                 "下載完成" if track else "下載沒有完成", kind)
         self.pending_offer = {
             "kind": kind, "track": track, "lang": speak, "fallback": bool(fallback and track),
+            "announce": "found" if plan.get("switch") and track else "",
         }
         await self.maybe_offer()
 
@@ -1401,9 +1585,12 @@ class Conversation:
                 await self.play_media(offer["track"], offer["lang"], hold=True, label="news_ready")
             else:
                 self.arm(offer)
-                if offer.get("fallback"):
-                    await self.say(self.voice, offer["lang"], "music_library")
-                await self.say(self.voice, offer["lang"], "music_ready")
+                if offer.get("announce") == "found":
+                    await self.say(self.voice, offer["lang"], "music_found")
+                else:
+                    if offer.get("fallback"):
+                        await self.say(self.voice, offer["lang"], "music_library")
+                    await self.say(self.voice, offer["lang"], "music_ready")
             if self.output_pending:
                 await self.play(bytes(round(self.speech.rate * AUDIO_TAIL_SECONDS) * 2))
                 self.output_finished = True
@@ -1433,6 +1620,12 @@ class Conversation:
         self.joke_at = random.choice(choices or [0])
         return pool[self.joke_at]
 
+    async def _speak_live(self, text, voice, speed, lang, *, answer=True):
+        """Synthesize one live line at the selected rate. 24 kHz skips the downsample."""
+        raw = await asyncio.get_running_loop().run_in_executor(
+            self.speech.tts_pool, self.speech.synth, text, voice, speed, lang, self.output_rate)
+        await self.play(raw, answer=answer, src_rate=self.output_rate)
+
     async def speak_joke(self, voice, lang, speed):
         self.hold_floor = True
         await self.show_floor(True)
@@ -1447,9 +1640,7 @@ class Conversation:
         if not text:
             text = self.next_joke(lang)
         await self.emit("assistant", turn=self.epoch, text=text)
-        raw = await asyncio.get_running_loop().run_in_executor(
-            self.speech.tts_pool, self.speech.synth, text, voice, speed, lang)
-        await self.play(raw, answer=True)
+        await self._speak_live(text, voice, speed, lang)
 
     async def remind_download(self, voice):
         """If a download finished during conversation, say so before this answer."""
@@ -1465,13 +1656,14 @@ class Conversation:
                     "nan": "新聞下載好矣，這馬愛播無？",
                     "en": "The news clip is ready. Should I play it?"}[offer["lang"]]
             await self.emit("assistant", turn=self.epoch, text=line)
-            spoken = await asyncio.get_running_loop().run_in_executor(
-                self.speech.tts_pool, self.speech.synth, line, voice, 1.0, offer["lang"])
-            await self.play(spoken, answer=True)
+            await self._speak_live(line, voice, 1.0, offer["lang"])
             return
-        if offer.get("fallback"):
-            await self.say(voice, offer["lang"], "music_library")
-        await self.say(voice, offer["lang"], "music_ready")
+        if offer.get("announce") == "found":
+            await self.say(voice, offer["lang"], "music_found")
+        else:
+            if offer.get("fallback"):
+                await self.say(voice, offer["lang"], "music_library")
+            await self.say(voice, offer["lang"], "music_ready")
 
     async def play_media(self, track, lang, *, hold, label=None):
         """Play a clip without letting speaker bleed stop it. `hold` trims news to a minute."""
@@ -1492,13 +1684,12 @@ class Conversation:
             await self.say(self.voice, lang, label)
         spoken = {"zh": f"播放{name}。", "yue": f"而家播{name}。", "nan": f"播{name}。", "en": f"Playing {name}."}[lang]
         await self.emit("assistant", turn=self.epoch, text=spoken)
-        intro = await asyncio.get_running_loop().run_in_executor(
-            self.speech.tts_pool, self.speech.synth, spoken, self.voice, 1.0, lang)
-        await self.play(intro, answer=True)
+        await self._speak_live(spoken, self.voice, 1.0, lang)
         start, seconds = (8, 52) if hold else (0, 300)
         kind_name = "news" if hold else "music"
         step = 15
         cursor = 0
+        self.music.playback_rate = self.output_rate
         upcoming = asyncio.create_task(asyncio.to_thread(
             self.music.render, track, start=start, seconds=min(step, seconds)))
         try:
@@ -1528,8 +1719,8 @@ class Conversation:
                 )) if cursor < seconds else None
                 await self._download_ui("download", min(99, round(cursor / seconds * 100)),
                                         f"正在播放 {name}", kind_name)
-                await self.play(piece, answer=True, pace=True)
-                if len(piece) < self.speech.rate * ask * 2 * 0.6:
+                await self.play(piece, answer=True, pace=True, src_rate=self.output_rate)
+                if len(piece) < self.output_rate * ask * 2 * 0.6:
                     break
         finally:
             if upcoming:
@@ -1548,6 +1739,9 @@ class Conversation:
             await self.say(voice, speak, "news_fetch")
             self.launch_fetch(plan, speak, "news")
             return
+        if plan["skill"] == "christmas":
+            await self._play_christmas(plan, voice, speak)
+            return
         if plan["skill"] == "saved":
             picker = getattr(self.music, "choose_kpop", None)
             track = picker() if picker else self.music.choose()
@@ -1558,6 +1752,29 @@ class Conversation:
             return
         await self.say(voice, speak, "music_fetch")
         self.launch_fetch(plan, speak, "music")
+
+    async def _play_christmas(self, plan, voice, speak):
+        """Play the saved All I Want clip now. Another song is searched, then waited for."""
+        if plan.get("switch"):
+            self.seeking_music = True
+            self.christmas_played = True
+            await self.say(voice, speak, "music_seek")
+            self.launch_fetch(
+                {"skill": "title", "query": plan.get("query") or "christmas songs official audio", "switch": True},
+                speak, "music")
+            return
+        first = getattr(self.music, "christmas_first", lambda: None)()
+        if first:
+            self.christmas_played = True
+            self.seeking_music = False
+            await self.say(voice, speak, "music_found")
+            await self.play_media(first, speak, hold=False)
+            return
+        self.seeking_music = True
+        await self.say(voice, speak, "music_seek")
+        self.launch_fetch(
+            {"skill": "title", "query": plan.get("query") or "christmas songs official audio"},
+            speak, "music")
 
     async def reply(self, text, voice, lang, style, speed, *, fresh=False):
         loop = asyncio.get_running_loop()
@@ -1594,10 +1811,7 @@ class Conversation:
             quick = NOISE_REPLY[lang]
             kind = None
             await self.emit("assistant", turn=self.epoch, text=quick)
-            await self.play(
-                await asyncio.get_running_loop().run_in_executor(
-                    self.speech.tts_pool, self.speech.synth, quick, voice, speed, lang),
-                answer=True)
+            await self._speak_live(quick, voice, speed, lang)
             return
         compact = COMPACT.sub("", text)
         # A language switch must not pull the question that was just answered.
@@ -1643,18 +1857,32 @@ class Conversation:
         if MEDIA_STOP_ASK.search(text) and not self.hold_floor and not self.floor_hold:
             line = NOT_PLAYING[lang]
             await self.emit("assistant", turn=self.epoch, text=line)
-            await self.play(
-                await asyncio.get_running_loop().run_in_executor(
-                    self.speech.tts_pool, self.speech.synth, line, voice, speed, lang),
-                    answer=True)
+            await self._speak_live(line, voice, speed, lang)
             return
         if self.armed and NO.fullmatch(compact_answer):
             self.armed = None
             await self.say(voice, self.command_lang(text, lang), "music_skip")
             return
         plan = self.music.interpret(text)
+        if plan is None and self.christmas_played and re.search(r"換一?首|換別|另一首|下一首", text or ""):
+            plan = {"skill": "christmas", "switch": True, "query": "christmas songs official audio"}
+        wants_saved = agrees_to_play(text) or (plan and plan.get("skill") == "saved")
+        # A Christmas search is still running or ready. 「請播放音樂」plays that song, not a random one.
+        if wants_saved and self.seeking_music and not self.armed:
+            if self.fetch and not self.fetch.done():
+                await self.say(voice, self.command_lang(text, lang), "music_seek")
+                return
+            offer = self.take_offer()
+            if offer and offer.get("track"):
+                self.seeking_music = False
+                await self.say(voice, offer.get("lang") or self.command_lang(text, lang), "music_found")
+                await self.play_media(offer["track"], offer.get("lang") or self.command_lang(text, lang), hold=False)
+                return
+            await self.say(voice, self.command_lang(text, lang), "music_seek")
+            return
         # 「找到歌了，要播嗎？」之後，ok / 請播 / 請播音樂都播剛才那首，不要再搜一次。
-        if self.armed and (agrees_to_play(text) or (plan and plan.get("skill") == "saved")):
+        if self.armed and wants_saved:
+            self.seeking_music = False
             track, hold = self.armed_media()
             self.armed = None
             await self.play_media(track, self.command_lang(text, lang), hold=hold)
@@ -1858,6 +2086,15 @@ class Conversation:
             # Travel turns do not call the live web; enrich the LLM with the cached itinerary.
             if cached and cached.get("results"):
                 results = cached["results"]
+        coffee = self.knowledge.coffee_reply(text, lang) if hasattr(self.knowledge, "coffee_reply") else ""
+        if coffee:
+            quick = coffee
+            kind = None
+            results = [{
+                "title": "拿咖啡",
+                "url": "knowledge://script",
+                "snippet": coffee,
+            }]
         if results:
             await self.emit("sources", turn=self.epoch, items=[
                 {"title": item["title"], "url": item["url"]} for item in results])
@@ -1881,10 +2118,10 @@ class Conversation:
                 started = time.monotonic()
                 # Synthesize immediately so the answer can queue behind the opener instead of after a gap.
                 raw = await loop.run_in_executor(
-                    self.speech.tts_pool, self.speech.synth, line, voice, speed, lang)
+                    self.speech.tts_pool, self.speech.synth, line, voice, speed, lang, self.output_rate)
                 if raw and not self.first_answer:
                     await self.perf(tts=millis(started))
-                await self.play(raw, answer=True)
+                await self.play(raw, answer=True, src_rate=self.output_rate)
 
         # The producer and audio worker run concurrently. Failure or barge-in
         # cancels both the token stream and any queued speech.

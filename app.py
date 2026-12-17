@@ -160,7 +160,7 @@ async def socket(request):
         state["session"] = session
         await session.emit(
             "started",
-            rate=state["speech"].rate,
+            rate=session.output_rate,
             language=session.language,
             voice=session.voice,
             paused=session.sleeping,

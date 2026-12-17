@@ -25,6 +25,8 @@ YUE_DIR = "vits-cantonese-hf-xiaomaiiwn"
 NAN_DIR = "vits-mms-nan"
 SPEAKER_MODEL = "speaker/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 INPUT_RATE = 16000
+# Phone playback. Kokoro's native rate is 24 kHz; 16 kHz cuts the tunnel stream by a third.
+OUTPUT_RATE = 16000
 FRAME = 512
 VAD_SILENCE = .48
 VOICES = {"female": 3, "male": 58}
@@ -137,9 +139,13 @@ PROMPTS = {
         "later": ("我去查一下，等一下閣共你講。",),
         "yield": ("好。",),
         "stop": ("好，我停矣。",),
+        "ptt_stop": ("好，收到，我先停止。請佇提示音了後閣講。",),
+        "ptt_ack": ("多謝，收到。",),
         "unstable": ("等一下，連線無穩，小等我一下。",),
         "switch_model": ("等一下，我換一個模型。",),
         "music_wait": ("我去揣看覓，等我一下。",),
+        "music_found": ("我頭先揣著矣。",),
+        "music_seek": ("我猶佇咧揣。",),
         "music_fetch": ("我咧揣音樂下載，請等一下。",),
         "music_ready": ("揣著歌矣，這馬愛播無？",),
         "music_skip": ("好，按呢先毋免播。",),
@@ -161,9 +167,13 @@ PROMPTS = {
         "later": ("我去查一查，等陣再話你知。",),
         "yield": ("好。",),
         "stop": ("好，我停咗。",),
+        "ptt_stop": ("好，收到，我停咗。請你喺提示音之後先講。",),
+        "ptt_ack": ("多謝，收到。",),
         "unstable": ("等陣，連線唔穩，等我一陣。",),
         "switch_model": ("等陣，我換緊個模型。",),
         "music_wait": ("我去搵下，等陣先。",),
+        "music_found": ("我啱啱搵到。",),
+        "music_seek": ("我仲搵緊。",),
         "music_fetch": ("我搵緊音樂下載，等一陣。",),
         "music_ready": ("搵到歌喇，而家播唔播？",),
         "music_skip": ("好，咁先唔播。",),
@@ -183,9 +193,13 @@ PROMPTS = {
         "later": ("我先去查，等一下告訴你。",),
         "yield": ("好。",),
         "stop": ("好，我停下來了。",),
+        "ptt_stop": ("OK，收到，我先停止，您先說在提示音之後。",),
+        "ptt_ack": ("謝謝，收到。",),
         "unstable": ("等一下，連線不穩，稍等我一下。",),
         "switch_model": ("請等一下，我更換一下模型。",),
         "music_wait": ("我去找找，等我一下。",),
+        "music_found": ("我剛找到。",),
+        "music_seek": ("我還在尋找。",),
         "music_fetch": ("我找音樂下載中，請等一下。",),
         "music_ready": ("找到歌了，要現在播嗎？",),
         "music_skip": ("好，那先不播。",),
@@ -227,9 +241,13 @@ PROMPTS = {
         "later": ("I'll look it up and tell you in a moment.",),
         "yield": ("OK.",),
         "stop": ("Okay, I'll stop.",),
+        "ptt_stop": ("Okay, got it. I'll stop. Please speak after the tone.",),
+        "ptt_ack": ("Copy that.",),
         "unstable": ("The connection is unstable. Give me a moment.",),
         "switch_model": ("One moment. I'm switching the model.",),
         "music_wait": ("I'll go find a song. Give me a moment.",),
+        "music_found": ("I just found one.",),
+        "music_seek": ("I'm still looking.",),
         "music_fetch": ("I'm downloading a song. Please wait.",),
         "music_ready": ("I found a song. Should I play it?",),
         "music_skip": ("Okay, I won't play it.",),
@@ -313,7 +331,9 @@ class Speech:
         if not config.validate():
             raise RuntimeError("Invalid Kokoro configuration")
         self.tts = sherpa.OfflineTts(config)
-        self.rate = self.tts.sample_rate
+        self.native_rate = int(self.tts.sample_rate)
+        # Cached prompts stay at 16 kHz. A call can still ask synth() for 24 kHz.
+        self.rate = OUTPUT_RATE
         yue = MODEL_DIR / YUE_DIR
         vits = sherpa.OfflineTtsVitsModelConfig(
             model=str(yue / f"{YUE_DIR}.onnx"), tokens=str(yue / "tokens.txt"),
@@ -377,7 +397,7 @@ class Speech:
             return None
         return float(min(a @ b for i, a in enumerate(vectors) for b in vectors[i + 1:]))
 
-    def synth(self, text, voice, speed=1.02, lang="zh"):
+    def synth(self, text, voice, speed=1.02, lang="zh", rate=None):
         text = re.sub(r"https?://\S+|\[\d+\]|[`*#_]|[\U0001F000-\U0001FFFF\u2600-\u27BF\uFE0F]", "", text).strip()
         if lang == "nan":
             # MMS Min Nan reads Pe̍h-ōe-jī, not Han characters, and has no digit tokens.
@@ -396,14 +416,16 @@ class Speech:
         else:
             result = self.tts.generate(text=text, sid=VOICES[voice], speed=speed)
         samples = np.asarray(result.samples)
-        if len(samples) and result.sample_rate != self.rate:
-            positions = np.arange(round(len(samples) * self.rate / result.sample_rate))
-            samples = np.interp(positions * result.sample_rate / self.rate, np.arange(len(samples)), samples)
+        target = int(rate or self.rate)
+        # 24 kHz matches Kokoro, so that choice does not resample during the reply.
+        if len(samples) and int(result.sample_rate) != target:
+            positions = np.arange(round(len(samples) * target / result.sample_rate))
+            samples = np.interp(positions * result.sample_rate / target, np.arange(len(samples)), samples)
         return (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
 
     def render(self, text, voice, cache, stamp, lang):
         sid = {"yue": "yue2", "nan": "nan1"}.get(lang, VOICES[voice])
-        key = hashlib.sha256(f"v1:{stamp}:{sid}:{text}".encode()).hexdigest()[:20]
+        key = hashlib.sha256(f"v2:{self.rate}:{stamp}:{sid}:{text}".encode()).hexdigest()[:20]
         file = cache / f"{key}.pcm"
         if file.is_file():
             return file.read_bytes()

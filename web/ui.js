@@ -8,7 +8,10 @@ const halt = byId("halt"), fillers = byId("fillers"), unstable = byId("unstable"
 const ask = byId("ask"), askSend = byId("ask-send");
 const transcript = byId("transcript");
 const mode = byId("attention-mode"), tone = byId("style"), speed = byId("speed");
+const sampleRate = byId("sample-rate");
 try {
+  const savedRate = localStorage.getItem("humanlike-rate");
+  if (savedRate === "16000" || savedRate === "24000") sampleRate.value = savedRate;
   if (localStorage.getItem("humanlike-fillers") === "0") {
     fillers.setAttribute("aria-pressed", "false");
     fillers.textContent = "語助詞：關";
@@ -22,7 +25,7 @@ const labels = {
   ready: ["等待你說話", "這一輪可以直接接著說，不用再叫我。"],
   listening: ["聆聽中", "你可以自然地說話，不用按住按鈕。"],
   thinking: ["思考中", "仍在收音；球體與下方波形會隨音量跳動。小廣同學正在組織回覆。"],
-  playing: ["播放中", "這段會播完。要中途停，按「說停止」後說「請停止」。"],
+  playing: ["播放中", "播放不會中斷。要中途停，按「說停止」後說「請停止」或「請關掉」。"],
   searching: ["查資料中", "仍在收音；球體與下方波形會隨音量跳動。"],
   speaking: ["小廣同學說話中", "你可以直接插話。"],
   muted: ["麥克風已靜音", "取消靜音後，說「小廣同學」重新開始。"],
@@ -44,16 +47,19 @@ function paintSession() {
   let text = "未通話";
   if (call?.ending) {
     mode = "ending";
-    text = "結束通話中";
+    text = "結束中";
   } else if (call?.watching) {
     mode = "watch";
-    text = "旁聽中";
+    text = "旁聽";
+  } else if (call?.ptt) {
+    mode = "ptt";
+    text = "按住";
   } else if (call && !call.startedOnce) {
     mode = "live";
-    text = "連線中";
+    text = "連線";
   } else if (call?.startedOnce) {
     mode = "live";
-    text = "通話中";
+    text = "通話";
   }
   status.dataset.mode = mode;
   status.textContent = text;
@@ -82,6 +88,13 @@ function state(name) {
   if (name === "offline" || name === "muted" || name === "connecting") {
     stage.style.setProperty("--level", ".05");
   }
+  if (call?.ptt === "hold" || call?.ptt === "record") {
+    byId("status").textContent = "按住說話";
+    byId("hint").textContent = "請繼續按住。低音提示之後說話，放開就送出。";
+    stage.dataset.ptt = "1";
+  } else if (!call?.ptt) {
+    delete stage.dataset.ptt;
+  }
   if (name === "listening" && !byId("live-stt").textContent) showHeard("正在聽…");
   paintSession();
 }
@@ -105,6 +118,7 @@ function settings() {
   return {
     voice: voice.value, style: tone.value, speed: Number(speed.value), mode: mode.value,
     fillers: fillers.getAttribute("aria-pressed") === "true",
+    rate: Number(sampleRate.value),
   };
 }
 
@@ -484,6 +498,7 @@ function stop(c, error) {
   if (call !== c) return;
   call = null;
   clearTimeout(c.connectionTimer);
+  clearTimeout(c.pttTimer);
   clearTimeout(c.retryTimer);
   clearInterval(c.heartbeat);
   clearTimeout(c.cueTimer);
@@ -498,13 +513,16 @@ function stop(c, error) {
   if (c.audio?.state !== "closed") c.audio?.close().catch(() => {});
   login.hidden = false;
   language(c, {});
-  tone.disabled = mode.disabled = speed.disabled = false;
+  tone.disabled = mode.disabled = speed.disabled = sampleRate.disabled = false;
   byId("llm").disabled = false;
   byId("memory").disabled = false;
   byId("applied").hidden = true;
   clearTimeout(c.appliedTimer);
   resetTranscript();
   renderPerf({metrics: {}});
+  end.setAttribute("aria-label", "結束通話");
+  end.classList.remove("ptt");
+  delete stage.dataset.ptt;
   byId("start").disabled = false;
   mute.disabled = end.disabled = halt.disabled = fillers.disabled = unstable.disabled =
     ask.disabled = askSend.disabled = true;
@@ -535,7 +553,7 @@ function showWatch(c, data) {
   login.hidden = true;
   mute.disabled = end.disabled = halt.disabled = fillers.disabled = unstable.disabled =
     ask.disabled = askSend.disabled = true;
-  voice.disabled = tone.disabled = mode.disabled = speed.disabled = true;
+  voice.disabled = tone.disabled = mode.disabled = speed.disabled = sampleRate.disabled = true;
   byId("llm").disabled = true;
   byId("memory").disabled = true;
   transcript.closest("details").open = true;
@@ -563,6 +581,9 @@ function receive(c, event) {
   }
   const data = JSON.parse(event.data);
   switch (data.type) {
+    case "rate":
+      c.rate = data.value;
+      break;
     case "started":
       clearTimeout(c.connectionTimer);
       clearInterval(c.heartbeat);
@@ -626,7 +647,7 @@ function receive(c, event) {
       const modes = {wake: "喚醒後對話", semantic: "免喚醒・語意判斷", direct: "直接對話"};
       if (typeof data.fillers === "boolean") paintFillers(data.fillers);
       const el = byId("applied");
-      el.textContent = `已套用：${styles[data.style] || ""}、${Number(data.speed).toFixed(2)}×、${modes[data.mode] || ""}、語助詞${data.fillers ? "開" : "關"}。從下一句回覆開始生效，不需要重連。`;
+      el.textContent = `已套用：${styles[data.style] || ""}、${Number(data.speed).toFixed(2)}×、${modes[data.mode] || ""}、語助詞${data.fillers ? "開" : "關"}、${Number(data.rate) === 16000 ? "16 kHz" : "24 kHz"}。從下一句回覆開始生效，不需要重連。`;
       el.hidden = false;
       clearTimeout(c.appliedTimer);
       c.appliedTimer = setTimeout(() => { el.hidden = true; }, 6000);
@@ -649,6 +670,20 @@ function receive(c, event) {
       if (data.value === "thinking" || data.value === "searching") c.waitState = data.value;
       state(data.value);
       break;
+    case "ptt":
+      if (c.watching) break;
+      if (data.phase === "tone") {
+        if (navigator.vibrate) navigator.vibrate([260, 80, 260, 80, 520]);
+      } else if (data.phase === "record" && (c.ptt === "hold" || c.ptt === "record")) {
+        c.ptt = "record";
+        c.pttFrames ||= [];
+        showHeard("請在提示音後說話，放開即送出");
+        state(stage.dataset.state || "ready");
+      } else if (data.phase === "idle" && c.ptt === "sent") {
+        leavePtt(c);
+        if (!byId("live-stt").textContent) showHeard("正在聽…");
+      }
+      break;
     case "begin":
       if (c.holdPlay) break;
       language(c, data);
@@ -668,6 +703,7 @@ function receive(c, event) {
       if (c.ending) break;
       c.holdPlay = false;
       c.hearStop = false;
+      c.pausePlay = false;
       c.work = false;
       c.finished = false;
       c.warned = false;
@@ -743,13 +779,15 @@ function receive(c, event) {
       c.holdPlay = !!data.hold;
       if (c.holdPlay) {
         c.hearStop = false;
+        c.pausePlay = false;
         c.mediaTurn = c.turn;
         state("playing");
         mute.textContent = "說停止";
         mute.setAttribute("aria-pressed", "false");
-        message("播放中已暫停收音，不會送去思考。要中途停，按「說停止」後說「請停止」。");
+        message("播放繼續。按「說停止」後，說「請停止」、「請關掉」或 please turn off the music 才會停。");
       } else {
         c.hearStop = false;
+        c.pausePlay = false;
         mute.textContent = c.muted ? "取消靜音" : "靜音";
         mute.setAttribute("aria-pressed", String(!!c.muted));
         message("");
@@ -819,7 +857,7 @@ async function attachMicrophone(c, presetStream) {
   c.capture.port.onmessage = ({data}) => {
     if (call !== c) return;
     // Always paint level while the mic is open (including thinking/searching).
-    if (!c.muted || c.holdPlay) paintMicLevel(data.level * 12);
+    if (!c.muted || c.holdPlay || c.ptt) paintMicLevel(data.level * 12);
     // Keep speech said while the socket is still opening, or the first wake is only a tail.
     if (!c.rate || c.ws?.readyState !== WebSocket.OPEN) {
       if (!c.muted && !c.cue && data.buffer) {
@@ -829,7 +867,11 @@ async function attachMicrophone(c, presetStream) {
       return;
     }
     flushMic(c);
-    if (c.cue) return;
+    if (c.ptt === "record" && data.buffer) {
+      (c.pttFrames ||= []).push(data.buffer);
+      if (c.pttFrames.length > 640) c.pttFrames.shift();
+    }
+    if (c.ptt || c.cue) return;
     if (c.holdPlay ? !c.hearStop : c.muted) return;
     if (c.ws.bufferedAmount > 8192) { c.dropped++; return; }
     c.ws.send(data.buffer);
@@ -857,7 +899,7 @@ login.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (call) return;
   const c = {
-    muted: false, holdPlay: false, hearStop: false, turn: 0, rate: 0, next: 0, finished: false,
+    muted: false, holdPlay: false, hearStop: false, pausePlay: false, turn: 0, rate: 0, next: 0, finished: false,
     waitState: "thinking", sources: new Set(), online: false, startedOnce: false, retries: 0,
     language: ["zh", "en", "yue", "nan"].includes(localStorage.getItem("humanlike-language"))
       ? localStorage.getItem("humanlike-language") : "zh", metrics: {}, dropped: 0, hasMic: false, hasSpeaker: false, textOnly: false,
@@ -923,13 +965,19 @@ byId("llm").addEventListener("change", () => {
 fetch("/api/llm").then((response) => response.json()).then((data) => {
   if (data.current && byId("llm").querySelector(`option[value="${data.current}"]`)) byId("llm").value = data.current;
 }).catch(() => {});
-for (const el of [voice, tone, mode, speed]) {
-  el.addEventListener("change", () => { if (call?.online && !call.watching) send(call, {type: "settings", ...settings()}); });
+for (const el of [voice, tone, mode, speed, sampleRate]) {
+  el.addEventListener("change", () => {
+    if (el === sampleRate) {
+      try { localStorage.setItem("humanlike-rate", sampleRate.value); } catch { /* private mode */ }
+    }
+    if (call?.online && !call.watching) send(call, {type: "settings", ...settings()});
+  });
 }
 speed.addEventListener("input", () => { byId("speed-value").value = `${Number(speed.value).toFixed(2)}×`; });
 function releaseFloor(c) {
   c.holdPlay = false;
   c.hearStop = false;
+  c.pausePlay = false;
   c.work = false;
   clearAudio(c);
   mute.textContent = c.muted ? "取消靜音" : "靜音";
@@ -987,7 +1035,9 @@ mute.addEventListener("click", () => {
     c.hearStop = !c.hearStop;
     mute.setAttribute("aria-pressed", String(c.hearStop));
     mute.textContent = c.hearStop ? "暫停收音" : "說停止";
-    message(c.hearStop ? "請說「請停止」或 please stop。" : "播放中已暫停收音，不會送去思考。");
+    message(c.hearStop
+      ? "播放繼續。請說「請停止」、「請關掉音樂」、「請關掉」、please stop 或 please turn off the music。"
+      : "播放中已暫停收音，不會送去思考。");
     send(c, {type: "mute", value: !c.hearStop});
     return;
   }
@@ -997,7 +1047,79 @@ mute.addEventListener("click", () => {
   if (c.muted) { c.work = false; clearAudio(c); }
   send(c, {type: "mute", value: c.muted});
 });
-end.addEventListener("click", () => {
+function leavePtt(c) {
+  if (!c) return;
+  c.ptt = null;
+  c.pttFrames = [];
+  end.setAttribute("aria-label", "結束通話");
+  end.classList.remove("ptt");
+  delete stage.dataset.ptt;
+  paintSession();
+}
+
+function armPtt(c) {
+  if (!c?.startedOnce || c.watching || c.ending) return;
+  c.ptt = "hold";
+  c.pttFrames = [];
+  flushPlayback(c);
+  end.setAttribute("aria-label", "放開送出");
+  end.classList.add("ptt");
+  stage.dataset.ptt = "1";
+  showHeard("按住說話");
+  state(stage.dataset.state || "ready");
+  send(c, {type: "ptt", phase: "down"});
+}
+
+function releasePtt(c) {
+  if (!c || (c.ptt !== "hold" && c.ptt !== "record")) return;
+  const frames = c.pttFrames || [];
+  c.ptt = "sent";
+  c.pttFrames = [];
+  end.setAttribute("aria-label", "結束通話");
+  end.classList.remove("ptt");
+  flushPlayback(c);
+  for (let i = 0; i < frames.length; i += 2) {
+    const first = new Uint8Array(frames[i]);
+    const second = frames[i + 1] ? new Uint8Array(frames[i + 1]) : null;
+    const raw = new Uint8Array(first.length + (second ? second.length : 0));
+    raw.set(first, 0);
+    if (second) raw.set(second, first.length);
+    let binary = "";
+    for (let n = 0; n < raw.length; n++) binary += String.fromCharCode(raw[n]);
+    send(c, {type: "ptt", phase: "chunk", audio: btoa(binary)});
+  }
+  send(c, {type: "ptt", phase: "up"});
+  showHeard(frames.length ? "已送出，小廣同學思考中" : "已放開");
+  paintSession();
+}
+
+let suppressEndClick = false;
+function cancelHold() {
+  const c = call;
+  clearTimeout(c?.pttTimer);
+  if (c && (c.ptt === "hold" || c.ptt === "record")) releasePtt(c);
+}
+end.addEventListener("pointerdown", (event) => {
+  const c = call;
+  if (!c?.startedOnce || c.watching || c.ending) return;
+  if (event.button != null && event.button !== 0) return;
+  suppressEndClick = false;
+  try { end.setPointerCapture(event.pointerId); } catch { /* already released */ }
+  c.pttTimer = setTimeout(() => {
+    suppressEndClick = true;
+    armPtt(c);
+  }, 3000);
+});
+end.addEventListener("pointerup", cancelHold);
+end.addEventListener("pointercancel", cancelHold);
+end.addEventListener("contextmenu", (event) => event.preventDefault());
+end.addEventListener("click", (event) => {
+  if (suppressEndClick) {
+    suppressEndClick = false;
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
   const c = call;
   if (!c?.startedOnce || c.watching || c.ending) return;
   c.ending = true;
@@ -1011,7 +1133,7 @@ end.addEventListener("click", () => {
 function beginWatch() {
   if (call) return;
   const c = {
-    muted: true, holdPlay: false, hearStop: false, turn: 0, rate: 0, next: 0, finished: false,
+    muted: true, holdPlay: false, hearStop: false, pausePlay: false, turn: 0, rate: 0, next: 0, finished: false,
     waitState: "thinking", sources: new Set(), online: false, startedOnce: false, retries: 0,
     watching: true, textOnly: true,
     language: ["zh", "en", "yue", "nan"].includes(localStorage.getItem("humanlike-language"))

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import struct
 import tempfile
 import unittest
@@ -13,10 +14,13 @@ from conversation import (
     NAMED_CHATTER, clock_reply,
     Conversation, DATE_ASK, addressed_text, agrees_to_play, calendar_reply, confirmed_weather_place,
     correct_homophones, is_affirmation,
-    looks_like_mandarin, mostly_cjk, polish, requested_language,
+    looks_like_mandarin, mostly_cjk, polish, prompt_tone, requested_language,
     split_phrase, strip_language_request, switch_only, switch_question, wants_media_stop, wants_stop,
 )
-from engines import FILLERS, PROMPTS, STOCK, VOICES, WHY_MOVE, Clip, Offline, Recognized, Voice, news_topic, stock_query
+from engines import (
+    FILLERS, INPUT_RATE, PROMPTS, STOCK, VOICES, WHY_MOVE, Clip, Offline, Recognized, Voice,
+    news_topic, stock_query,
+)
 from knowledge import Knowledge
 from music import MusicAgent
 from memory import Memory, friend_name, introduction
@@ -62,7 +66,7 @@ class Speech:
     def consistency(self, _):
         return self.mixed
 
-    def synth(self, _, voice, speed=1.02, lang="zh"):
+    def synth(self, _, voice, speed=1.02, lang="zh", rate=None):
         self.lang = lang
         self.last_speed = speed
         return b"\x10\x20" if voice == "male" else b"\x30\x40"
@@ -169,6 +173,44 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.memory.recent(), [])
         self.assertTrue(self.wire.of("forgotten"))
         self.assertTrue(self.wire.of("clear"))
+
+    async def test_push_to_talk_stops_playback_and_answers_without_wiping_memory(self):
+        self.assertIn("您先說在提示音之後", PROMPTS["zh"]["ptt_stop"][0])
+        self.assertEqual(PROMPTS["en"]["ptt_ack"][0], "Copy that.")
+        self.assertEqual(len(prompt_tone(24000)), 24000 * 2 * 2)
+        import conversation as conversation_mod
+        original = conversation_mod.prompt_tone
+        conversation_mod.prompt_tone = lambda rate: b"\x00\x02" * 80
+        try:
+            self.session.memory.set("name", "小明")
+            self.session.history = [{"role": "user", "content": "舊問題"}]
+            self.session.hold_floor = True
+            self.session.woken_once = False
+            self.session.speech.text = "今天星期幾"
+            await self.session.control({"type": "ptt", "phase": "down"})
+            if self.session.ptt_wait:
+                await self.session.ptt_wait
+            self.assertEqual(self.session.ptt, "record")
+            self.assertFalse(self.session.hold_floor)
+            self.assertEqual(self.session.memory.get("name"), "小明")
+            self.assertEqual(self.session.history, [{"role": "user", "content": "舊問題"}])
+            self.assertEqual([item["phase"] for item in self.wire.of("ptt")], ["hold", "tone", "record"])
+            self.assertTrue(any(item["text"].startswith("ptt_stop") for item in self.wire.of("assistant")))
+            self.assertIn(b"\x00\x02", b"".join(item["pcm"] for item in self.wire.of("audio")))
+            pcm = np.zeros(INPUT_RATE, dtype="<i2").tobytes()
+            await self.session.control({"type": "ptt", "phase": "chunk", "audio": base64.b64encode(pcm).decode()})
+            await self.session.control({"type": "ptt", "phase": "up"})
+        finally:
+            conversation_mod.prompt_tone = original
+        self.assertIsNone(self.session.ptt)
+        self.assertTrue(self.session.woken_once)
+        self.assertEqual(self.session.memory.get("name"), "小明")
+        self.assertIn("舊問題", [item["content"] for item in self.session.history])
+        self.assertEqual(self.wire.of("user")[-1]["text"], "今天星期幾")
+        self.assertTrue(any(item["text"].startswith("ptt_ack") for item in self.wire.of("assistant")))
+        self.assertIn("星期", self.wire.of("assistant")[-1]["text"])
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.assertEqual(self.wire.of("ptt")[-1]["phase"], "idle")
 
     async def test_fillers_start_on_and_the_switch_is_applied(self):
         self.assertTrue(self.session.use_fillers)
@@ -840,7 +882,12 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(wants_stop("今天有什麼新聞"))
         self.assertTrue(wants_media_stop("請停止"))
         self.assertTrue(wants_media_stop("please stop"))
+        self.assertTrue(wants_media_stop("please turn off the music"))
+        self.assertTrue(wants_media_stop("請關掉音樂"))
+        self.assertTrue(wants_media_stop("請關掉"))
+        self.assertTrue(wants_media_stop("嗯請停止"))
         self.assertFalse(wants_media_stop("不要講了"))
+        self.assertFalse(wants_media_stop("不要停止"))
         self.assertEqual(polish("我知道了哦", "zh"), "我知道了。")
         self.assertEqual(polish("好的喔～", "zh"), "好的。")
         self.assertEqual(polish("Hello.", "en"), "Hello.")
@@ -953,6 +1000,50 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.session.control({"type": "played", "turn": self.session.epoch})
         self.assertFalse(self.session.hold_floor)
 
+    async def test_please_stop_after_the_listen_button_cuts_music(self):
+        self.session.hold_floor = True
+        self.session.listen_stop = True
+        self.s.text = "請停止"
+        await self.session.consider_stop(np.zeros(INPUT_RATE, dtype=np.float32))
+        self.assertFalse(self.session.hold_floor)
+        self.assertTrue(self.wire.of("clear"))
+        self.assertTrue(any(item["text"].startswith("stop") for item in self.wire.of("assistant")))
+        self.session.hold_floor = True
+        self.s.text = "不要講了"
+        await self.session.consider_stop(np.zeros(INPUT_RATE, dtype=np.float32))
+        self.assertTrue(self.session.hold_floor)
+        for phrase in ("請關掉", "請關掉音樂", "please turn off the music"):
+            self.session.hold_floor = True
+            self.s.text = phrase
+            await self.session.consider_stop(np.zeros(INPUT_RATE, dtype=np.float32))
+            self.assertFalse(self.session.hold_floor, phrase)
+
+    async def test_a_coffee_request_answers_from_the_script(self):
+        self.b.streamed = False
+        await self.say("小廣同學，請幫我拿一杯咖啡")
+        spoken = self.wire.of("assistant")[-1]["text"]
+        self.assertIn("2027", spoken)
+        self.assertIn("咖啡", spoken)
+        self.assertFalse(self.b.streamed)
+        sources = [item for event in self.wire.of("sources") for item in event.get("items") or []]
+        self.assertTrue(any(item["url"] == "knowledge://script" for item in sources))
+
+    async def test_sample_rate_can_be_16_or_24(self):
+        self.assertEqual(self.session.output_rate, 24000)
+        await self.session.control({"type": "settings", "rate": 16000})
+        self.assertEqual(self.session.output_rate, 16000)
+        await self.session.control({"type": "settings", "rate": 24000})
+        self.assertEqual(self.session.output_rate, 24000)
+        await self.session.control({"type": "settings", "rate": 8000})
+        self.assertEqual(self.session.output_rate, 24000)
+
+    async def test_listening_for_stop_does_not_pause_playback(self):
+        self.session.hold_floor = True
+        self.session.listen_stop = True
+        await self.session.play(b"\x01\x02" * 400, pace=True)
+        self.assertTrue(self.wire.of("audio"))
+        self.assertTrue(self.session.hold_floor)
+
     async def test_music_waits_then_plays_a_saved_skill(self):
         class Stub:
             def interpret(self, text):
@@ -1005,6 +1096,39 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.session.hold_floor)
         self.assertTrue(any(item["text"].startswith("news_ready") for item in self.wire.of("assistant")))
         self.assertFalse(self.b.streamed)
+
+    async def test_a_missed_news_search_plays_a_saved_clip(self):
+        self.knowledge.replace_category("music", [{
+            "title": "BBC News bulletin",
+            "body": "BBC News bulletin。BBC",
+            "source": "https://www.youtube.com/watch?v=BBCnewsClip1",
+            "payload": {
+                "artist": "BBC",
+                "query": "BBC news bulletin",
+                "video_id": "BBCnewsClip1",
+                "genre": "news",
+            },
+        }])
+
+        class Stub:
+            def interpret(self, text):
+                return {"skill": "news"} if "新聞" in text else None
+
+            def find_breaking(self, on_progress=None):
+                return None
+
+            def find_known(self, picks, on_progress=None):
+                return {"title": picks[0]["title"], "file": "n.wav", "genre": "news"}
+
+            def render(self, _track, start=0, seconds=300):
+                return b"\x01\x02" * 20
+
+        self.session.music = Stub()
+        await self.say("小廣同學，請播新聞")
+        await self.session.fetch
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        self.assertTrue(any(item["text"].startswith("news_ready") for item in self.wire.of("assistant")))
+        self.assertIn("BBC News bulletin", self.wire.of("assistant")[-1]["text"])
 
     async def test_a_missed_song_is_picked_from_the_catalog(self):
         self.knowledge.replace_category("music", [{
@@ -1080,6 +1204,47 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.session.fetch
         self.assertEqual(stub.titles, ["christmas songs official audio"])
         self.assertEqual(stub.known, [])
+        await self.session.control({"type": "played", "turn": self.session.epoch})
+        await self.say("好")
+        self.assertIn("Last Christmas", self.wire.of("assistant")[-1]["text"])
+
+    async def test_christmas_plays_the_saved_first_song(self):
+        class Stub:
+            def interpret(self, text):
+                if "換" in text:
+                    return {"skill": "christmas", "switch": True, "query": "christmas songs official audio"}
+                if "christmas" in text.casefold() or "聖誕" in text:
+                    return {"skill": "christmas", "switch": False, "query": "christmas songs official audio"}
+                return {"skill": "saved"}
+
+            def christmas_first(self):
+                return {"title": "All I Want for Christmas Is You", "file": "a.webm", "genre": "christmas"}
+
+            def choose_kpop(self):
+                raise AssertionError("christmas playback must not pick kpop")
+
+            def find_title(self, query, on_progress=None, genre=""):
+                import time
+                while not getattr(self, "allow", False):
+                    time.sleep(0.01)
+                return {"title": "Last Christmas", "file": "c.webm"}
+
+            def render(self, _track, start=0, seconds=300):
+                return b"\x01\x02" * 20
+
+        self.session.music = Stub()
+        self.session.music.allow = False
+        await self.say("小廣同學，請你找音樂播有關christmas的歌")
+        self.assertIsNone(self.session.fetch)
+        self.assertTrue(any(item["text"].startswith("music_found") for item in self.wire.of("assistant")))
+        self.assertIn("All I Want", self.wire.of("assistant")[-1]["text"])
+        await self.say("換一首")
+        self.assertTrue(any(item["text"].startswith("music_seek") for item in self.wire.of("assistant")))
+        self.assertIsNotNone(self.session.fetch)
+        await self.say("請播放音樂")
+        self.assertTrue(self.wire.of("assistant")[-1]["text"].startswith("music_seek"))
+        self.session.music.allow = True
+        await self.session.fetch
         await self.session.control({"type": "played", "turn": self.session.epoch})
         await self.say("好")
         self.assertIn("Last Christmas", self.wire.of("assistant")[-1]["text"])

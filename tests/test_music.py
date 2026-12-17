@@ -22,7 +22,21 @@ class MusicAgentTests(unittest.TestCase):
         self.assertEqual(agent.interpret("放輕鬆的歌"), {"skill": "saved"})
         self.assertEqual(agent.interpret("播放七里香"), {"skill": "title", "query": "七里香"})
         self.assertEqual(agent.interpret("播 Supernova"), {"skill": "title", "query": "Supernova"})
-        self.assertEqual(agent.interpret("我想聽聖誕歌"), {"skill": "title", "query": "christmas songs official audio"})
+        self.assertEqual(agent.interpret("我想聽聖誕歌"), {
+            "skill": "christmas", "switch": False, "query": "christmas songs official audio",
+        })
+        self.assertEqual(agent.interpret("請你找音樂播有關christmas的歌"), {
+            "skill": "christmas", "switch": False, "query": "christmas songs official audio",
+        })
+        self.assertEqual(agent.interpret("請你找音樂播有關christamas的歌"), {
+            "skill": "christmas", "switch": False, "query": "christmas songs official audio",
+        })
+        self.assertEqual(agent.interpret("播一首chrismas的歌"), {
+            "skill": "christmas", "switch": False, "query": "christmas songs official audio",
+        })
+        self.assertEqual(agent.interpret("聖誕歌換一首"), {
+            "skill": "christmas", "switch": True, "query": "christmas songs official audio",
+        })
         self.assertEqual(agent.interpret("播kpop"), {"skill": "title", "query": "kpop official audio"})
         self.assertEqual(agent.interpret("kpop"), {"skill": "title", "query": "kpop official audio"})
         self.assertEqual(agent.interpret("播 blackpink"), {"skill": "title", "query": "BLACKPINK"})
@@ -33,8 +47,12 @@ class MusicAgentTests(unittest.TestCase):
         self.assertEqual(audio_query("BLACKPINK"), "BLACKPINK official audio")
         self.assertEqual(audio_query("kpop official audio"), "kpop official audio")
         self.assertEqual(agent.interpret("K popop"), {"skill": "title", "query": "kpop official audio"})
-        self.assertEqual(agent.interpret("放一首 Christmas"), {"skill": "title", "query": "christmas songs official audio"})
-        self.assertEqual(agent.interpret("christmas songs"), {"skill": "title", "query": "christmas songs official audio"})
+        self.assertEqual(agent.interpret("放一首 Christmas"), {
+            "skill": "christmas", "switch": False, "query": "christmas songs official audio",
+        })
+        self.assertEqual(agent.interpret("christmas songs"), {
+            "skill": "christmas", "switch": False, "query": "christmas songs official audio",
+        })
         self.assertEqual(agent.interpret("播新聞"), {"skill": "news"})
         self.assertEqual(agent.interpret("播放 CNN 新聞"), {"skill": "news"})
         self.assertIsNone(agent.interpret("放輕鬆"))

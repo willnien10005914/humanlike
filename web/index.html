@@ -5,17 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#11141c">
   <title>小廣同學 · 即時語音</title>
-  <link rel="stylesheet" href="/style.css?v=9">
-  <script type="module" src="/ui.js?v=21"></script>
+  <link rel="stylesheet" href="/style.css?v=12">
+  <script type="module" src="/ui.js?v=27"></script>
 </head>
 <body>
   <header>
-    <div class="brand"><strong>小廣同學</strong><span>即時語音</span></div>
+    <div class="brand">
+      <strong>小廣同學</strong>
+      <span class="local"><i></i>Jetson 本機推論</span>
+    </div>
     <div class="session-bar">
       <span id="lang-chip">國語</span>
       <span id="call-status">未通話</span>
     </div>
-    <div class="local"><i></i> Jetson 本機推論</div>
   </header>
   <main>
     <section class="stage" data-state="offline" aria-labelledby="status">
@@ -23,9 +25,9 @@
       <div class="orb-wrap">
         <div class="orb" aria-hidden="true"><div class="surface"></div><div class="glow"></div></div>
         <form id="login" class="orb-form">
-          <button id="start" type="submit">開始通話</button>
+          <button id="start" type="submit" aria-label="開始通話"></button>
         </form>
-        <button id="end" type="button" class="hangup" disabled>結束通話</button>
+        <button id="end" type="button" class="hangup" aria-label="結束通話" disabled></button>
       </div>
       <p id="live-stt" class="live-stt" hidden></p>
       <div class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
@@ -80,6 +82,12 @@
           <option value="gemma-4-e2b">Gemma 4 E2B（Q4）</option>
           <option value="llama-3.2-3b">Llama 3.2 3B（Q4）</option>
           <option value="ministral-3-3b">Ministral 3 3B（Q4）</option>
+        </select>
+      </label>
+      <label>音檔
+        <select id="sample-rate" title="24 kHz 直接播放。16 kHz 較省流量，回話時會從 24 kHz 轉下來。">
+          <option value="24000">24 kHz（較快）</option>
+          <option value="16000">16 kHz（省流量）</option>
         </select>
       </label>
       <label class="speed">說話速度 <output id="speed-value" for="speed">1.00×</output>

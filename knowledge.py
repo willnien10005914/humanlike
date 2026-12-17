@@ -12,7 +12,7 @@ from pathlib import Path
 from memory import terms
 
 
-CATEGORIES = ("weather", "news", "joke", "travel", "tech", "music", "quote", "movie")
+CATEGORIES = ("weather", "news", "joke", "travel", "tech", "music", "quote", "movie", "script")
 DEFAULT_PATH = Path(__file__).parent / ".runtime" / "knowledge" / "store.sqlite"
 
 # Keep aliases local so the cache agent does not import sherpa via engines.
@@ -137,6 +137,32 @@ def cached_weather_line(info, lang):
     return f"{place}現在 {temp} 度，{sky}{dry}{extra}。"
 
 
+COFFEE_ASK = re.compile(
+    r"(?:幫|請|麻煩|共我|給我|畀|俾).{0,8}(?:拿|端|倒|沖|泡|帶|買|送|弄|來|攞|拎|提).{0,8}咖啡|"
+    r"(?:拿|端|倒|買|送|攞|拎|提).{0,4}(?:一)?杯咖啡|"
+    r"\b(?:please\s+)?(?:help me\s+)?(?:get|bring|fetch|grab|make|pour)\b.{0,24}\bcoffee\b|"
+    r"\b(?:can you|could you)\b.{0,24}\bcoffee\b",
+    re.I,
+)
+COFFEE_SPEECH = {
+    "zh": "我的身體快好了，等我會走的時候再去幫你拿咖啡，期待2027年見面。",
+    "yue": "我個身體就快好啦，等我行得嘅時候再幫你攞咖啡，期待2027年見面。",
+    "nan": "我的身體快好矣，等我會行的時陣，閣去共你提咖啡，期待2027年見面。",
+    "en": "My body is almost better. When I can walk, I'll get you a coffee. I look forward to seeing you in 2027.",
+}
+
+
+def coffee_script_row():
+    return {
+        "title": "拿咖啡",
+        "body": COFFEE_SPEECH["zh"],
+        "place": "",
+        "lang": "zh",
+        "source": "knowledge://script",
+        "payload": {"id": "coffee", "speech": COFFEE_SPEECH},
+    }
+
+
 def _payload(row):
     try:
         data = json.loads(row.get("payload") or "{}")
@@ -168,6 +194,10 @@ def _music_score(row, text):
         score += 5
     if re.search(r"k[\s\-]?pop|韓", folded, re.I) and (data.get("genre") == "kpop" or "kpop" in blob.casefold()):
         score += 1
+    if re.search(r"christmas|xmas|聖誕", folded, re.I) and (
+        data.get("genre") == "christmas" or re.search(r"christmas|xmas|聖誕", blob, re.I)
+    ):
+        score += 4
     for word in re.findall(r"[A-Za-z][A-Za-z0-9']{2,}|[\u3400-\u9fff]{2,}", folded):
         token = word.casefold()
         if token in {"the", "official", "audio", "song", "songs", "music", "kpop", "pop"}:
@@ -483,6 +513,24 @@ class Knowledge:
             "SELECT * FROM docs WHERE category=? ORDER BY id", ("movie",)
         ).fetchall()]
 
+    def coffee_reply(self, text, lang="zh"):
+        """Spoken line for a request to fetch coffee, from the script row when it is stored."""
+        if not COFFEE_ASK.search(text or ""):
+            return ""
+        speech = {}
+        try:
+            row = self.db.execute(
+                "SELECT payload FROM docs WHERE category=? AND title=? ORDER BY id DESC LIMIT 1",
+                ("script", "拿咖啡"),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row:
+            speech = _payload(dict(row)).get("speech") or {}
+        if not isinstance(speech, dict) or not speech:
+            speech = COFFEE_SPEECH
+        return str(speech.get(lang) or speech.get("zh") or COFFEE_SPEECH["zh"])
+
     def movie_speech(self, text, lang="zh"):
         """Spoken now-playing or 2026 box-office line, or None when this is not a movie question."""
         if not _MOVIE_ASK.search(text or ""):
@@ -568,6 +616,28 @@ class Knowledge:
                 "query": data.get("query") or f"{artist} {title}".strip(),
                 "video_id": str(data.get("video_id") or "") or _video_id(row.get("source") or ""),
                 "genre": data.get("genre") or "kpop",
+            })
+        return picks
+
+    def news_picks(self, limit=3):
+        """Saved news clips to play when a live bulletin search misses."""
+        rows = [
+            row for row in self.music_rows()
+            if _payload(row).get("genre") == "news"
+        ]
+        if not rows:
+            return []
+        random.shuffle(rows)
+        picks = []
+        for row in rows[:limit]:
+            data = _payload(row)
+            title = row.get("title") or "新聞"
+            picks.append({
+                "title": title,
+                "artist": data.get("artist") or "",
+                "query": data.get("query") or title,
+                "video_id": str(data.get("video_id") or "") or _video_id(row.get("source") or ""),
+                "genre": "news",
             })
         return picks
 

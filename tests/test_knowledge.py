@@ -222,3 +222,22 @@ class KnowledgeTests(unittest.TestCase):
         weather = self.store.offline_answer("紐約天氣", "zh", kind="weather", place="紐約")
         self.assertIn("紐約", weather["quick"])
         self.assertIn("5", weather["quick"])
+
+    def test_coffee_request_uses_the_script_in_each_language(self):
+        self.assertIn("2027", self.store.coffee_reply("請幫我拿一杯咖啡", "zh"))
+        self.assertIn("攞咖啡", self.store.coffee_reply("唔該幫我攞杯咖啡", "yue"))
+        self.assertIn("提咖啡", self.store.coffee_reply("請你共我提一杯咖啡", "nan"))
+        self.assertIn("2027", self.store.coffee_reply("please get me a cup of coffee", "en"))
+        self.assertEqual(self.store.coffee_reply("今天天氣如何", "zh"), "")
+        self.store.replace_category("script", [{
+            "title": "拿咖啡",
+            "body": "自訂",
+            "payload": {"speech": {
+                "zh": "自訂咖啡回覆2027",
+                "yue": "自訂",
+                "nan": "自訂",
+                "en": "custom 2027",
+            }},
+        }])
+        self.assertEqual(self.store.coffee_reply("請幫我拿一杯咖啡", "zh"), "自訂咖啡回覆2027")
+        self.assertEqual(self.store.coffee_reply("can you bring me a coffee", "en"), "custom 2027")

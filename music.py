@@ -57,6 +57,11 @@ POLITE = re.compile(
     r"^(?:那|那麼|請|幫我|可以|能不能|可不可以|我想|想要|想|來|給我|你|妳|麻煩)+"
 )
 GENERIC_QUERY = re.compile(r"^(?:音樂|歌曲|首歌|一首歌|一個音樂|歌|music|song|songs)$", re.I)
+CHRISTMAS = re.compile(r"chris\w{0,3}mas|xmas|聖誕", re.I)
+SONG_SWITCH = re.compile(
+    r"換一?首|換別|別的一首|另一首|其他首|下一首|another|different song|next song",
+    re.I,
+)
 NEWS_PLAY = re.compile(
     r"^(?:播放|播|放|聽).{0,8}(?:新聞|快訊|breaking)|"
     r"(?:cnn|bbc).{0,16}(?:新聞|news|podcast)|"
@@ -170,6 +175,12 @@ class MusicAgent:
         compact = re.sub(r"[\W_]+", "", stripped, flags=re.UNICODE)
         if NEWS_PLAY.search(compact):
             return {"skill": "news"}
+        if CHRISTMAS.search(stripped) or CHRISTMAS.search(compact):
+            return {
+                "skill": "christmas",
+                "switch": bool(SONG_SWITCH.search(stripped)),
+                "query": "christmas songs official audio",
+            }
         if GENERIC.search(compact):
             return {"skill": "saved"}
         if (artist := artist_request(stripped)):
@@ -250,6 +261,17 @@ class MusicAgent:
     def choose_kpop(self):
         found = [track for track in self.tracks() if track.get("genre") == "kpop"]
         return random.choice(found) if found else None
+
+    def christmas_first(self):
+        """The pre-downloaded All I Want clip, else any saved Christmas track."""
+        found = [
+            track for track in self.tracks()
+            if track.get("genre") == "christmas" or CHRISTMAS.search(track.get("title") or "")
+        ]
+        for track in found:
+            if "all i want" in track.get("title", "").casefold():
+                return track
+        return found[0] if found else None
 
     def cached(self, query):
         needle = query.casefold()
@@ -383,12 +405,15 @@ class MusicAgent:
         return bool(self.render(track, seconds=1))
 
     def render(self, track, *, start=0, seconds=300):
-        """24 kHz mono PCM. News asks for roughly one minute."""
+        """Mono PCM at playback_rate (16 or 24 kHz). News asks for roughly one minute."""
         source = self.directory / track["file"]
+        rate = int(getattr(self, "playback_rate", None) or 24000)
+        if rate not in (16000, 24000):
+            rate = 24000
         args = [_tool("ffmpeg"), "-v", "error"]
         if start:
             args += ["-ss", str(start)]
-        args += ["-t", str(seconds), "-i", str(source), "-ac", "1", "-ar", "24000", "-f", "wav", "pipe:1"]
+        args += ["-t", str(seconds), "-i", str(source), "-ac", "1", "-ar", str(rate), "-f", "wav", "pipe:1"]
         try:
             completed = subprocess.run(args, check=True, capture_output=True, timeout=90)
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:

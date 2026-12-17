@@ -31,7 +31,7 @@ from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
 from zhconv import convert
 
-from knowledge import Knowledge, cached_weather_line
+from knowledge import Knowledge, cached_weather_line, coffee_script_row
 
 
 LOG = logging.getLogger("knowledge_agent")
@@ -108,6 +108,12 @@ SEED_MUSIC = (
     {"title": "Magnetic", "artist": "ILLIT", "query": "ILLIT Magnetic official audio"},
     {"title": "Super Shy", "artist": "NewJeans", "query": "NewJeans Super Shy official audio"},
     {"title": "How Sweet", "artist": "NewJeans", "query": "NewJeans How Sweet official audio"},
+    {"title": "All I Want for Christmas Is You", "artist": "Mariah Carey", "query": "Mariah Carey All I Want for Christmas Is You official audio", "video_id": "bXlk2q_kt3I", "genre": "christmas"},
+    {"title": "Last Christmas", "artist": "Wham!", "query": "Wham Last Christmas official audio", "video_id": "E8gmARGvPlI", "genre": "christmas"},
+    {"title": "It's Beginning to Look a Lot Like Christmas", "artist": "Michael Bublé", "query": "Michael Buble It's Beginning to Look a Lot Like Christmas official audio", "video_id": "QJ5DOWPGxwg", "genre": "christmas"},
+    {"title": "Meta apps outage", "artist": "BBC News", "query": "BBC News Meta outage", "video_id": "u56_4WK3CEw", "genre": "news"},
+    {"title": "Meta privacy fine", "artist": "BBC News", "query": "BBC News Meta privacy fine", "video_id": "WN8ST2fj1FY", "genre": "news"},
+    {"title": "OpenAI delays ChatGPT model", "artist": "BBC News", "query": "BBC News OpenAI ChatGPT model", "video_id": "4McMxLrom2M", "genre": "news"},
 )
 
 # (display name, zh.wikipedia title, en.wikipedia title)
@@ -361,11 +367,13 @@ async def refresh_feeds(http, store: Knowledge, stamp: str):
     return total
 
 
-def _music_row(title, artist, query, video_id="", source=""):
+def _music_row(title, artist, query, video_id="", source="", genre="kpop"):
     video_id = re.sub(r"[^A-Za-z0-9_-]", "", video_id or "")[:16]
+    kind = genre or "kpop"
+    body = f"{title}。{artist}" if kind == "news" else f"{title}，演唱：{artist}"
     return {
         "title": title[:120],
-        "body": f"{title}，演唱：{artist}"[:420],
+        "body": body[:420],
         "place": "",
         "lang": "zh",
         "source": (source or (f"https://www.youtube.com/watch?v={video_id}" if video_id else "seed"))[:300],
@@ -373,7 +381,7 @@ def _music_row(title, artist, query, video_id="", source=""):
             "artist": artist,
             "query": query,
             "video_id": video_id,
-            "genre": "kpop",
+            "genre": kind,
         },
     }
 
@@ -428,14 +436,17 @@ async def refresh_music(http, store: Knowledge, stamp: str):
         except (asyncio.TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
             LOG.warning("music %s failed: %s", query, type(exc).__name__)
     rows = [
-        _music_row(item["title"], item["artist"], item["query"], item.get("video_id") or "")
+        _music_row(
+            item["title"], item["artist"], item["query"], item.get("video_id") or "",
+            genre=item.get("genre") or "kpop",
+        )
         for item in seeds
     ]
     rows.extend(extras)
     if rows:
-        store.replace_category("music", rows[:40], refreshed_at=stamp)
-    LOG.info("music -> %s", len(rows[:40]))
-    return len(rows[:40])
+        store.replace_category("music", rows[:48], refreshed_at=stamp)
+    LOG.info("music -> %s", len(rows[:48]))
+    return len(rows[:48])
 
 
 def _clean_joke(text, lang):
@@ -680,8 +691,8 @@ MOVIE_SNAPSHOT = (
         "title": "2026全球最賣座",
         "source": "https://www.boxofficemojo.com/year/world/2026/",
         "speech": {
-            "zh": "2026年全球最賣座，統計到12月15日，第一是蜘蛛人：重生日，約25.4億美元，接著是奧德賽約18.1億、玩具總動員5約11.5億、Michael約10.3億，以及超級瑪利歐銀河電影版約10.1億美元。",
-            "en": "As of December 15, the biggest movies of 2026 are Spider-Man: Brand New Day at about 2.54 billion dollars, The Odyssey at 1.81 billion, Toy Story 5 at 1.15 billion, Michael at 1.03 billion, and The Super Mario Galaxy Movie at 1.01 billion.",
+            "zh": "2026年全球最賣座，統計到12月17日，第一是蜘蛛人：重生日，約25.4億美元，接著是奧德賽約18.1億、玩具總動員5約11.5億、Michael約10.3億，以及超級瑪利歐銀河電影版約10.1億美元。",
+            "en": "As of December 17, the biggest movies of 2026 are Spider-Man: Brand New Day at about 2.54 billion dollars, The Odyssey at 1.81 billion, Toy Story 5 at 1.15 billion, Michael at 1.03 billion, and The Super Mario Galaxy Movie at 1.01 billion.",
         },
     },
     {
@@ -689,8 +700,8 @@ MOVIE_SNAPSHOT = (
         "title": "美國上映",
         "source": "https://www.boxofficemojo.com/weekend/2026W50/",
         "speech": {
-            "zh": "美國上週末票房由 Zero A.D.: The Birth of Christ 領先，飢餓遊戲：黎明收割和 Focker In-Law 排在後面。12月18日將上映復仇者聯盟：末日崛起和沙丘：第三部。",
-            "en": "Last weekend in the US, Zero A.D.: The Birth of Christ led the box office, followed by The Hunger Games: Sunrise on the Reaping and Focker In-Law. Avengers: Doomsday and Dune: Part Three open on December 18.",
+            "zh": "美國12月11日至13日週末票房由 Zero A.D.: The Birth of Christ 領先，約1444萬美元，飢餓遊戲：黎明收割約1337萬，Focker In-Law 約600萬。復仇者聯盟：末日崛起和沙丘：第三部於12月18日在美國上映。",
+            "en": "Over the December 11 to 13 weekend in the US, Zero A.D.: The Birth of Christ led with about 14.4 million dollars, followed by The Hunger Games: Sunrise on the Reaping at 13.4 million and Focker In-Law at 6 million. Avengers: Doomsday and Dune: Part Three open in the US on December 18.",
         },
     },
     {
@@ -698,8 +709,8 @@ MOVIE_SNAPSHOT = (
         "title": "台灣上映",
         "source": "https://premiere.itman.net.tw/",
         "speech": {
-            "zh": "台灣目前最賣座的新片是國片高寮大劫，累計票房約4316萬元。熱映中還有沙丘：第三部、飢餓遊戲：黎明收割和哥吉拉-0.0。復仇者聯盟：末日崛起預計12月16日上映。",
-            "en": "In Taiwan, the local film Gao Liao Da Jie is the current box-office leader at about 43 million New Taiwan dollars. Dune: Part Three, The Hunger Games: Sunrise on the Reaping, and Godzilla Minus Zero are also playing. Avengers: Doomsday opens on December 16.",
+            "zh": "台灣上週票房由國片高寮大劫領先，累計約4316萬元。沙丘：第三部已於12月15日上映，復仇者聯盟：末日崛起已於12月16日上映。熱映中還有飢餓遊戲：黎明收割和哥吉拉-0.0。",
+            "en": "In Taiwan, last week's box-office leader was the local film Gao Liao Da Jie at about 43 million New Taiwan dollars. Dune: Part Three opened on December 15, and Avengers: Doomsday opened on December 16. The Hunger Games: Sunrise on the Reaping and Godzilla Minus Zero are also playing.",
         },
     },
     {
@@ -707,8 +718,8 @@ MOVIE_SNAPSHOT = (
         "title": "韓國上映",
         "source": "https://www.yna.co.kr/view/AKR20261214035100005",
         "speech": {
-            "zh": "韓國12月票房由國片暴雪連續領先，累計約133萬人次。蠟筆小新劇場版妖怪假期、女巫王國和吉伊卡哇也在熱映。",
-            "en": "In Korea this December, the local thriller White Blast has stayed number one, with about 1.33 million admissions. Crayon Shin-chan's yokai vacation movie, Hexed, and Chiikawa are also in theaters.",
+            "zh": "韓國12月11日至13日週末，國片暴雪連續第四週票房第一，累計約131萬人次。蠟筆小新劇場版妖怪假期、吉伊卡哇和女巫王國也在熱映。",
+            "en": "Over the December 11 to 13 weekend in Korea, the local thriller White Blast was number one for a fourth week, with about 1.31 million total admissions. Crayon Shin-chan's yokai vacation movie, Chiikawa, and Hexed are also in theaters.",
         },
     },
     {
@@ -716,16 +727,16 @@ MOVIE_SNAPSHOT = (
         "title": "日本上映",
         "source": "https://www.cinematoday.jp/news/N0158538",
         "speech": {
-            "zh": "日本上週末由 VIVANT 連兩週拿下第一，公開十天票房破105億日圓。藥屋少女的呢喃劇場版、哥吉拉-0.0，以及累計195億日圓的吉伊卡哇人魚島的秘密也在上映。",
-            "en": "In Japan last weekend, VIVANT was number one for a second week and passed 10.5 billion yen in ten days. The Apothecary Diaries movie, Godzilla Minus Zero, and Chiikawa, which has earned 19.5 billion yen, are also playing.",
+            "zh": "日本12月11日至13日週末由 VIVANT 連兩週拿下第一，公開十天票房破105億日圓。藥屋少女的呢喃劇場版、哥吉拉-0.0，以及累計195億日圓的吉伊卡哇人魚島的秘密也在上映。",
+            "en": "Over the December 11 to 13 weekend in Japan, VIVANT was number one for a second week and passed 10.5 billion yen in ten days. The Apothecary Diaries movie, Godzilla Minus Zero, and Chiikawa, which has earned 19.5 billion yen, are also playing.",
         },
     },
 )
 
 
 async def refresh_movies(http, store: Knowledge, stamp: str):
-    """Store the December 15, 2026 theatrical snapshot. Live pages are recorded as sources."""
-    del http  # The figures below were checked against those pages on 2026-12-15.
+    """Store the December 17, 2026 theatrical snapshot. Live pages are recorded as sources."""
+    del http  # Figures checked on 2026-12-17 against Box Office Mojo, The Numbers, KOBIS, and Taiwan listings.
     rows = []
     for item in MOVIE_SNAPSHOT:
         body = item["speech"]["zh"]
@@ -737,7 +748,7 @@ async def refresh_movies(http, store: Knowledge, stamp: str):
             "source": item["source"],
             "payload": {
                 "market": item["market"],
-                "as_of": "2026-12-15",
+                "as_of": "2026-12-17",
                 "speech": item["speech"],
             },
         })
@@ -771,13 +782,15 @@ async def run(categories, db_path=None):
                 counts["quote"] = await refresh_quotes(http, store, stamp)
             if "movie" in categories:
                 counts["movie"] = await refresh_movies(http, store, stamp)
+            store.replace_category("script", [coffee_script_row()], refreshed_at=stamp)
+            counts["script"] = store.count("script")
         store.set_meta("refreshed_at", stamp)
         store.set_meta("agent_version", "3")
         summary = {
             "refreshed_at": stamp,
             "path": str(store.path),
             "counts": {category: store.count(category)
-                       for category in ("weather", "news", "joke", "travel", "tech", "music", "quote", "movie")},
+                       for category in ("weather", "news", "joke", "travel", "tech", "music", "quote", "movie", "script")},
             "ran": counts,
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
