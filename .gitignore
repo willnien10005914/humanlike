@@ -2,5 +2,6 @@
 .runtime/
 models/
 __pycache__/
+cpp/build/
 .env
 *.wav
