@@ -1,4 +1,6 @@
 import asyncio
+import collections
+import contextlib
 import json
 import logging
 import os
@@ -58,10 +60,17 @@ def decode(message):
 async def status(request):
     runtime = request.app[RUNTIME]
     ready = await runtime["brain"].ready()
-    return web.json_response(
-        {"ready": ready, "busy": bool(runtime.get("active"))},
-        status=200 if ready else 503,
-    )
+    body = {"ready": ready, "busy": bool(runtime.get("active"))}
+    session = runtime.get("session")
+    stats = getattr(session, "audio_stats", None) if session is not None else None
+    if stats:
+        body["audio"] = {
+            "queued": stats["depth"],
+            "dropped": stats["dropped"],
+            "last_ms": round(stats["vad_ms"], 2),
+            "slow": stats["slow"],
+        }
+    return web.json_response(body, status=200 if ready else 503)
 
 
 async def llm_status(request):
@@ -149,6 +158,9 @@ async def socket(request):
     state["active"] = True
     state["session"] = None
     session = None
+    pump_task = None
+    wakeup = None
+    stopped = False
     try:
         if not await state["brain"].ready():
             await ws.send_json({"type": "error", "text": "Jetson 的本機模型尚未就緒。"})
@@ -167,6 +179,35 @@ async def socket(request):
         )
         await session.idle()
         await session.attention("paused" if session.sleeping else session.mode)
+        # 512 samples at 16 kHz is 32 ms. Keep up to 16 s so a slow reply
+        # cancellation cannot stall the socket or drop the wake word.
+        audio = collections.deque(maxlen=500)
+        controls = collections.deque()
+        wakeup = asyncio.Event()
+        stats = {"depth": 0, "dropped": 0, "vad_ms": 0.0, "slow": 0}
+        session.audio_stats = stats
+
+        async def pump():
+            while not stopped:
+                if controls:
+                    await session.control(controls.popleft())
+                    continue
+                if audio:
+                    pcm = audio.popleft()
+                    stats["depth"] = len(audio)
+                    started = time.perf_counter()
+                    await session.frame(pcm)
+                    elapsed = (time.perf_counter() - started) * 1000
+                    stats["vad_ms"] = elapsed
+                    if elapsed > 50:
+                        stats["slow"] += 1
+                    continue
+                wakeup.clear()
+                if stopped or audio or controls:
+                    continue
+                await wakeup.wait()
+
+        pump_task = asyncio.create_task(pump())
         budget = 100.
         last_frame = time.monotonic()
         async for message in ws:
@@ -180,12 +221,30 @@ async def socket(request):
                 if budget < 0:
                     await ws.close(code=1008, message=b"Audio arriving too fast")
                     break
-                await session.frame(message.data)
+                if len(audio) == audio.maxlen:
+                    stats["dropped"] += 1
+                    if stats["dropped"] == 1 or stats["dropped"] % 100 == 0:
+                        logging.info("Audio queue dropped %s frames", stats["dropped"])
+                audio.append(message.data)
+                stats["depth"] = len(audio)
+                wakeup.set()
             elif message.type == aiohttp.WSMsgType.TEXT:
-                await session.control(decode(message))
+                controls.append(decode(message))
+                wakeup.set()
     except TimeoutError:
         await ws.close(code=1011, message=b"No microphone or heartbeat frames")
     finally:
+        if pump_task is not None:
+            stopped = True
+            wakeup.set()
+            try:
+                await asyncio.wait_for(pump_task, timeout=3)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pump_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pump_task
+            except Exception:
+                logging.exception("Audio pump stopped")
         try:
             if session:
                 await session.close()

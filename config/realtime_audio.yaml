@@ -1,0 +1,36 @@
+# Experimental scheduling hints for the Jetson Orin Nano voice app.
+# The Python service does not apply SCHED_FIFO or SCHED_RR: the jetson user's
+# hard rtprio limit is 0, so those calls would fail. scripts/apply_realtime_settings.sh
+# can renice llama-server and pin it to two cores. It does not change IRQs,
+# the CPU governor, the kernel, or the bootloader.
+realtime_audio:
+  enabled: false
+
+  audio_capture:
+    # Microphone audio arrives from the browser websocket, not a local ALSA callback.
+    cpu_affinity: [2]
+    scheduling_policy: SCHED_OTHER
+    priority: 0
+
+  vad:
+    cpu_affinity: [3]
+    scheduling_policy: SCHED_OTHER
+    priority: 0
+
+  wake_word:
+    # Wake is a text match after SenseVoice ASR. There is no separate wake engine.
+    cpu_affinity: [3]
+    scheduling_policy: SCHED_OTHER
+    priority: 0
+
+  asr:
+    scheduling_policy: SCHED_OTHER
+
+  qwen:
+    # The running model is whatever LLAMA_MODEL is in .runtime/settings.env.
+    cpu_affinity: [4, 5]
+    nice: 5
+    scheduling_policy: SCHED_OTHER
+
+  web_server:
+    scheduling_policy: SCHED_OTHER

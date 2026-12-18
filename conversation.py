@@ -771,6 +771,7 @@ class Conversation:
         self.yielded = False
         self.last_yield_at = 0.
         self.echo_until = 0.
+        self._retired = set()
         self.use_fillers = True
         self.woken_once = False
         self.offered = False
@@ -1009,11 +1010,41 @@ class Conversation:
         await self._cancel_jobs()
         await self.interrupt()
 
-    async def interrupt(self, *, drain=True):
+    def _retire(self, task):
+        """Keep a cancelled task alive until it stops, without blocking the caller."""
+        if task is None or task.done():
+            return
+        self._retired.add(task)
+
+        def _done(done):
+            self._retired.discard(done)
+            if done.cancelled():
+                return
+            done.exception()
+
+        task.add_done_callback(_done)
+
+    async def _stop_tasks(self, tasks, *, wait):
+        pending = []
+        for task in tasks:
+            if task is None or task.done():
+                continue
+            task.cancel()
+            pending.append(task)
+        if wait:
+            for task in pending:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        else:
+            for task in pending:
+                self._retire(task)
+
+    async def interrupt(self, *, drain=True, wait=True):
         """Cancel the in-flight reply. drain=False keeps the utterance that just barged in.
 
         Bump the output generation before and after cancellation so a sentence that
-        was already queued cannot speak on the new turn.
+        was already queued cannot speak on the new turn. wait=False lets microphone
+        frames keep moving while the cancelled reply unwinds.
         """
         was_playing = self.hold_floor or self.floor_hold
         self.suppress_output = True
@@ -1026,25 +1057,18 @@ class Conversation:
         self.pending_history = []
         if drain:
             self._drain_vad()
-        if self.task and not self.task.done():
-            self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.task
+        current = self.task
         self.task = None
-        background = []
+        background = [current]
         if self.research and not self.research.done():
-            self.research.cancel()
             background.append(self.research)
         self.research = None
         if self.fetch and not self.fetch.done():
-            self.fetch.cancel()
             background.append(self.fetch)
         self.fetch = None
         self.pending_offer = None
         background.extend(self.orchestra.cancel())
-        for job in background:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await job
+        await self._stop_tasks(background, wait=wait)
         self.output_generation += 1
         await self.emit("clear", turn=self.epoch)
         self.suppress_output = False
@@ -1248,7 +1272,7 @@ class Conversation:
             if speaking and not self.hold_floor:
                 if self.output_pending:
                     self.active_until = time.monotonic() + WINDOW_SECONDS
-                await self.interrupt(drain=False)
+                await self.interrupt(drain=False, wait=False)
         self.in_speech = detected
         while not self.vad.empty():
             samples = self.vad.front.samples.copy()
@@ -1274,10 +1298,10 @@ class Conversation:
         if audio_key and audio_key == self._last_audio_key and now - self._last_audio_at < 8:
             return
         self._last_audio_key, self._last_audio_at = audio_key, now
-        if self.task and not self.task.done():
-            self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.task
+        previous = self.task if self.task and not self.task.done() else None
+        if previous is not None:
+            previous.cancel()
+            self._retire(previous)
         self.epoch += 1
         self.output_pending = False
         self.output_finished = False
